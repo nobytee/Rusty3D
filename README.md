@@ -1,6 +1,8 @@
-# rf-mesh
+# Rusty3D
 
-Reads 3D models and draws them on the CPU. Written in Rust for file previews: 13 kinds of files, no graphics card, no window, no `unsafe`.
+[![CI](https://github.com/nobytee/Rusty3D/actions/workflows/ci.yml/badge.svg)](https://github.com/nobytee/Rusty3D/actions/workflows/ci.yml)
+
+The crate `rf-mesh`: reads 3D models and draws them on the CPU. Written in Rust for file previews: 13 kinds of files, no graphics card, no window, no `unsafe`.
 
 ![A gear from a 3MF file, a coloured knot from a PLY file and a half printed vase from G-code, all drawn by rf-mesh](docs/models.png)
 
@@ -34,7 +36,7 @@ Models are drawn solid and with flat shading. There is no transparency, no anima
 It is not on crates.io. Add it from this repository:
 
 ```sh
-cargo add --git <address of this repository> rf-mesh
+cargo add --git https://github.com/nobytee/Rusty3D rf-mesh
 ```
 
 ```rust,no_run
