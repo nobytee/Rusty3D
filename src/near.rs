@@ -17,19 +17,41 @@ const MAX_PICTURES: usize = 512 << 20;
 
 type Shown = Option<Arc<image::RgbaImage>>;
 
+/// Gives a file by its place from the model's folder, `/` between the parts; `None` when there is none.
+pub type Give<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+
 pub struct Near<'a> {
     /// The model's folder; `None` when it comes from memory.
     pub dir: Option<&'a Path>,
+    /// Asked instead of the disk.
+    give: Option<Give<'a>>,
     pub cancel: &'a AtomicBool,
     /// How much may still be read or unpacked.
     pub left: Cell<u64>,
     pictures: RefCell<HashMap<String, Shown>>,
     pictures_left: Cell<usize>,
+    /// The filaments the model has numbers for and no colours, and the colours they were given: see [`crate::filament`].
+    pub slots: RefCell<Vec<(u32, u32)>>,
 }
 
 impl<'a> Near<'a> {
     pub fn new(dir: Option<&'a Path>, cancel: &'a AtomicBool, left: u64) -> Self {
-        Near { dir, cancel, left: Cell::new(left), pictures: RefCell::default(), pictures_left: Cell::new(MAX_PICTURES) }
+        Near { dir, give: None, cancel, left: Cell::new(left), pictures: RefCell::default(), pictures_left: Cell::new(MAX_PICTURES), slots: RefCell::default() }
+    }
+
+    /// With `give` in place of a folder.
+    pub fn giving(give: Give<'a>, cancel: &'a AtomicBool, left: u64) -> Self {
+        Near { give: Some(give), ..Near::new(None, cancel, left) }
+    }
+
+    /// The colour of filament `n`, which the file does not say.
+    pub fn unnamed(&self, n: u32) -> u32 {
+        let c = crate::filament::filament(n);
+        let mut slots = self.slots.borrow_mut();
+        if !slots.iter().any(|s| s.0 == n) {
+            slots.push((n, c));
+        }
+        c
     }
 
     pub fn go_on(&self) -> Result<(), Error> {
@@ -65,6 +87,11 @@ impl<'a> Near<'a> {
     /// user's sign-in there just by looking at a file. Programs also write the full path the picture had on the author's PC; of that
     /// only the name is of use.
     pub fn read(&self, name: &str) -> Option<Vec<u8>> {
+        if let Some(give) = self.give {
+            let out = places(name).iter().find_map(|p| give(&p.to_string_lossy().replace('\\', "/")))?;
+            self.left.set(self.left.get().checked_sub(out.len() as u64)?);
+            return Some(out);
+        }
         let dir = self.dir?;
         let path = places(name).into_iter().map(|p| dir.join(p)).find(|p| p.is_file())?;
         let mut file = std::fs::File::open(path).ok()?;
@@ -142,5 +169,15 @@ mod tests {
         assert_eq!(near(5).read("D:/x/a.png").as_deref(), Some(b"12345".as_slice()));
         assert!(near(4).read("a.png").is_none() && near(5).read("b.png").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+        // where there is no disk to read, the caller is asked for the same places and no others
+        let asked = RefCell::new(Vec::new());
+        let give = |p: &str| {
+            asked.borrow_mut().push(p.to_string());
+            (p == "../textures/a.png").then(|| b"123".to_vec())
+        };
+        let near = Near::giving(&give, &go, 3);
+        assert_eq!(near.read("..\\..\\a.png").as_deref(), Some(b"123".as_slice()));
+        assert_eq!(*asked.borrow(), ["a.png", "textures/a.png", "../textures/a.png"]);
+        assert!(near.read("a.png").is_none(), "no more than may be read in all");
     }
 }

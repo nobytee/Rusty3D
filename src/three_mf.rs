@@ -4,7 +4,8 @@
 //! Colours come from two places. The standard has materials, colours for each corner and pictures laid over the surface. The slicers
 //! (Bambu Studio, OrcaSlicer, PrusaSlicer) do not use those: they say which filament a part or a painted spot is printed with, and
 //! keep the filaments' colours in a settings file of their own. Both are read, and all of it ends as one colour a triangle, the only
-//! thing the drawing knows: a triangle whose colour changes across it is cut into smaller ones.
+//! thing the drawing knows: a triangle whose colour changes across it is cut into smaller ones. A painted model without such settings
+//! (made to be put into a project that has the filaments) gets the user's (`crate::filament`).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Seek};
@@ -14,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use memchr::{memchr, memmem};
 use zip::ZipArchive;
 
+use crate::near::Near;
 use crate::paint::{FINE, Found, Picture, Pictured, Tile, decode, graded, lay, mixed};
 use crate::parse::{finite, number};
 use crate::space::{HERE, Place, both, put};
@@ -33,7 +35,8 @@ pub fn is_3mf_head(head: &[u8]) -> bool {
 }
 
 /// Reads a whole file. `max` is the most that may be unpacked, and the most the triangles may take as a binary STL file.
-pub fn read(data: &[u8], max: u64, cancel: &AtomicBool) -> Result<Found, Error> {
+pub fn read(data: &[u8], near: &Near, max: u64) -> Result<Found, Error> {
+    let cancel = near.cancel;
     let zip = ZipArchive::new(Cursor::new(data)).map_err(broken)?;
     let mut pack = Pack { zip, left: max, cancel };
     let root = match pack.read("_rels/.rels")?.as_deref().and_then(|r| related(r, b"/3dmodel")) {
@@ -53,8 +56,18 @@ pub fn read(data: &[u8], max: u64, cancel: &AtomicBool) -> Result<Found, Error> 
         count: 0,
         tris: Vec::new(),
         colours: Vec::new(),
+        painted: false,
+        materials: Vec::new(),
     };
     b.all()?;
+    if b.tris.is_empty() {
+        // a project saved for the printer only: its models are left out, the finished plates are in it
+        let plate = (1..=36).find_map(|n| b.pack.read(&format!("Metadata/plate_{n}.gcode")).transpose()).transpose()?;
+        if let Some(plate) = plate {
+            return crate::gcode::read(&plate, near, max);
+        }
+    }
+    b.name_filaments(near);
     // (a model without any colour is drawn as an STL is)
     if b.colours.iter().all(|c| *c == PLAIN) {
         b.colours = Vec::new();
@@ -119,6 +132,17 @@ impl Pack<'_> {
                 return Ok(Some(out));
             }
         }
+    }
+}
+
+impl Pack<'_> {
+    /// The first `most` bytes of a part.
+    fn start(&mut self, name: &str, most: u64) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let most = most.min(self.left);
+        self.zip.by_name(name).ok()?.take(most).read_to_end(&mut out).ok()?;
+        self.left -= out.len() as u64;
+        Some(out)
     }
 }
 
@@ -281,6 +305,11 @@ impl Slicer {
             if let Some(d) = part("Metadata/Slic3r_PE_model.config") {
                 s.read_parts(&d);
             }
+        } else if let Some(d) = part("Metadata/model_settings.config") {
+            s.read_parts(&d);
+        }
+        if s.filaments.iter().all(|c| *c == PLAIN) {
+            s.filaments = elsewhere(pack);
         }
         s
     }
@@ -321,31 +350,82 @@ impl Slicer {
         }
     }
 
-    fn filament(&self, n: u32) -> u32 {
-        (n as usize).checked_sub(1).and_then(|i| self.filaments.get(i)).copied().unwrap_or(PLAIN)
+}
+
+/// The filaments' colours from wherever else in the package a slicer left them: each of them, and each of their versions, has places of its
+/// own, so all settings are looked through for the names they use.
+fn elsewhere(pack: &mut Pack) -> Vec<u32> {
+    const MOST: u64 = 8 << 20;
+    let mut names: Vec<String> = pack.zip.file_names().filter_map(|n| n.ok()).map(|n| n.to_string()).filter(|n| n.to_ascii_lowercase().starts_with("metadata/")).collect();
+    names.sort_unstable();
+    let ends = |n: &str, with: &[&str]| with.iter().any(|w| n.to_ascii_lowercase().ends_with(w));
+    // (settings before finished plates: these are large, and only name the filaments they use)
+    let settings = names.iter().filter(|n| ends(n, &[".config", ".ini", ".json", ".xml", ".txt"]));
+    for name in settings.chain(names.iter().filter(|n| ends(n, &[".gcode"]))).take(64) {
+        let Some(d) = pack.start(name, if ends(name, &[".gcode"]) { 1 << 20 } else { MOST }) else { continue };
+        for found in [json_colours(&d), ini_colours(&d), used_colours(&d), plate_colours(&d)] {
+            if found.iter().any(|c| *c != PLAIN) {
+                return found;
+            }
+        }
     }
+    Vec::new()
+}
+
+/// A colour for each number from 1 on; those between that have none are [`PLAIN`].
+fn numbered(list: impl Iterator<Item = (u32, u32)>) -> Vec<u32> {
+    let mut out = Vec::new();
+    for (n, c) in list.filter(|(n, _)| (1..=256).contains(n)) {
+        out.resize(out.len().max(n as usize), PLAIN);
+        out[n as usize - 1] = c;
+    }
+    out
+}
+
+/// `<filament id="2" type="PLA" color="#00AE42"/>`: what a plate was cut into layers for (Bambu Studio, OrcaSlicer).
+fn used_colours(data: &[u8]) -> Vec<u32> {
+    if memmem::find(data, b"<filament ").is_none() {
+        return Vec::new();
+    }
+    numbered(tags(data).filter(|t| t.name == b"filament").filter_map(|t| Some((t.int(b"id")?, colour(t.get(b"color")?)?))))
+}
+
+/// `"filament_colors": ["#00AE42"], "filament_ids": [1]`, the numbers from 0 on: the same for the picture of a plate.
+fn plate_colours(data: &[u8]) -> Vec<u32> {
+    if memmem::find(data, b"\"filament_colors\"").is_none() {
+        return Vec::new();
+    }
+    let read = || {
+        let v: serde_json::Value = serde_json::from_slice(data).ok()?;
+        let (colours, ids) = (v.get("filament_colors")?.as_array()?, v.get("filament_ids").and_then(|i| i.as_array()));
+        let nth = |i: usize| ids.map_or(Some(i as u64), |ids| ids.get(i)?.as_u64());
+        Some(numbered(colours.iter().enumerate().filter_map(|(i, c)| Some((u32::try_from(nth(i)?).ok()?.checked_add(1)?, colour(c.as_str()?.as_bytes())?)))))
+    };
+    read().unwrap_or_default()
 }
 
 fn unquoted(v: &[u8]) -> &[u8] {
     v.strip_prefix(b"\"").and_then(|v| v.strip_suffix(b"\"")).unwrap_or(v)
 }
 
-/// `"filament_colour": ["#FFFFFF", "#0A2CA5"]` in the project's JSON.
+/// `"filament_colour": ["#FFFFFF", "#0A2CA5"]` in the project's JSON; the extruders' own colours if it has only those.
 fn json_colours(data: &[u8]) -> Vec<u32> {
-    let list = || {
-        const NAME: &[u8] = b"\"filament_colour\"";
-        let rest = &data[memmem::find(data, NAME)? + NAME.len()..];
+    let list = |name: &[u8]| {
+        let rest = &data[memmem::find(data, name)? + name.len()..];
         let rest = rest.trim_ascii_start().strip_prefix(b":")?.trim_ascii_start().strip_prefix(b"[")?;
-        Some(&rest[..memchr(b']', rest)?])
+        let list = &rest[..memchr(b']', rest)?];
+        Some(list.split(|b| *b == b'"').skip(1).step_by(2).map(|c| colour(c).unwrap_or(PLAIN)).collect::<Vec<_>>())
     };
-    list().unwrap_or_default().split(|b| *b == b'"').skip(1).step_by(2).map(|c| colour(c).unwrap_or(PLAIN)).collect()
+    let any = |v: &Vec<u32>| v.iter().any(|c| *c != PLAIN);
+    [b"\"filament_colour\"".as_slice(), b"\"extruder_colour\""].iter().filter_map(|n| list(n)).find(any).unwrap_or_default()
 }
 
 /// `; extruder_colour = #FF8000;""` and `; filament_colour = ...`: the first where the user gave one, else the second.
-fn ini_colours(data: &[u8]) -> Vec<u32> {
+pub(crate) fn ini_colours(data: &[u8]) -> Vec<u32> {
     let list = |name: &str| -> Vec<u32> {
         let value = data.split(|b| *b == b'\n').find_map(|l| {
-            let l = l.trim_ascii_start().strip_prefix(b";")?.trim_ascii_start().strip_prefix(name.as_bytes())?;
+            let l = l.trim_ascii_start();
+            let l = l.strip_prefix(b";").unwrap_or(l).trim_ascii_start().strip_prefix(name.as_bytes())?;
             l.trim_ascii_start().strip_prefix(b"=")
         });
         value.unwrap_or_default().split(|b| *b == b';').map(|c| colour(unquoted(c.trim_ascii())).unwrap_or(PLAIN)).collect()
@@ -353,6 +433,41 @@ fn ini_colours(data: &[u8]) -> Vec<u32> {
     let (own, filament) = (list("extruder_colour"), list("filament_colour"));
     let at = |v: &[u32], i: usize| v.get(i).copied().unwrap_or(PLAIN);
     (0..own.len().max(filament.len())).map(|i| if at(&own, i) == PLAIN { at(&filament, i) } else { at(&own, i) }).collect()
+}
+
+impl Build<'_> {
+    /// Gives what is printed with a filament that filament's colour: the slicer's, or, if the file has none, that of the material with
+    /// this number, or the one it has for every such file (`crate::filament`; these are noted in `near`, so that the user can change them).
+    fn name_filaments(&mut self, near: &Near) {
+        let mut used: Vec<u32> = Vec::new();
+        for c in self.colours.iter().filter(|c| is_filament(**c)) {
+            let n = *c & !FILAMENT;
+            if !used.contains(&n) {
+                used.push(n);
+            }
+        }
+        used.sort_unstable();
+        // (a model of one filament nobody named is one without colours)
+        let bare = !self.painted && used.len() < 2;
+        let materials = !bare && used.last().is_some_and(|n| *n as usize <= self.materials.len());
+        let mut colours = HashMap::new();
+        for n in used {
+            let nth = |all: &[u32]| all.get((n as usize).wrapping_sub(1)).copied().filter(|c| *c != PLAIN);
+            let colour = match nth(&self.slicer.filaments).or_else(|| nth(&self.materials).filter(|_| materials)) {
+                Some(c) => c,
+                None if bare => PLAIN,
+                None => near.unnamed(n),
+            };
+            colours.insert(n, colour);
+        }
+        for c in self.colours.iter_mut().filter(|c| is_filament(**c)) {
+            *c = colours[&(*c & !FILAMENT)];
+        }
+    }
+}
+
+fn is_filament(c: u32) -> bool {
+    c != PLAIN && c & FILAMENT != 0
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -469,6 +584,10 @@ struct Build<'a> {
     count: usize,
     tris: Vec<Tri>,
     colours: Vec<u32>,
+    /// Something of it has a filament of its own, not only its object.
+    painted: bool,
+    /// The first list of materials or colours in the file.
+    materials: Vec<u32>,
 }
 
 impl Build<'_> {
@@ -529,16 +648,13 @@ impl Build<'_> {
             return Err(Error::TooBig);
         }
         self.count += object.count;
-        let own = self.slicer.filament(filament);
         for (t, c) in object.tris.iter().zip(&object.colours) {
             let t = t.map(|p| put(&at, p));
             if finite(&t) {
                 self.tris.push(t);
-                self.colours.push(match *c {
-                    PLAIN => own,
-                    c if c & FILAMENT != 0 => self.slicer.filament(c & !FILAMENT),
-                    c => c,
-                });
+                // (which colour a filament has: see `name_filaments`)
+                self.colours.push(if *c == PLAIN { FILAMENT | filament & 0xffff } else { *c });
+                self.painted |= is_filament(*c);
             }
         }
         if depth < MAX_DEPTH {
@@ -588,7 +704,14 @@ impl Build<'_> {
                             model.objects.insert(id, o);
                         }
                     }
-                    b"basematerials" | b"colorgroup" | b"texture2dgroup" | b"compositematerials" | b"multiproperties" => groups.extend(group.take()),
+                    b"basematerials" | b"colorgroup" | b"texture2dgroup" | b"compositematerials" | b"multiproperties" => {
+                        if self.materials.is_empty()
+                            && let Some((_, g)) = &group
+                        {
+                            self.materials = g.looks.iter().map(|l| l.colour).take_while(|c| *c != PLAIN).collect();
+                        }
+                        groups.extend(group.take());
+                    }
                     _ => {}
                 }
                 continue;
@@ -769,7 +892,11 @@ mod tests {
 
     fn open(parts: &[(&str, &[u8])]) -> Result<Found, Error> {
         // (no limit at all is one, too)
-        read(&pack(parts), u64::MAX, &AtomicBool::new(false))
+        from(&pack(parts), u64::MAX, &AtomicBool::new(false))
+    }
+
+    fn from(data: &[u8], max: u64, cancel: &AtomicBool) -> Result<Found, Error> {
+        read(data, &Near::new(None, cancel, max), max)
     }
 
     fn model(resources: &str, build: &str) -> String {
@@ -905,6 +1032,56 @@ mod tests {
         assert_eq!(read("", modifier.as_bytes()), [(RED, 8.0)]);
     }
 
+    /// Of a file with what is said of its filaments: the colours, and the filaments nobody named.
+    fn named(xml: &str, more: &[(&str, &[u8])]) -> (Vec<(u32, f32)>, Vec<u32>) {
+        let m = model(xml, "");
+        let data = pack(&[&[("3D/3dmodel.model", m.as_bytes())], more].concat());
+        let go = AtomicBool::new(false);
+        let near = Near::new(None, &go, 1 << 30);
+        let mut all = areas(&super::read(&data, &near, 1 << 30).unwrap());
+        all.sort_by(|a, b| b.0.cmp(&a.0));
+        (all, near.slots.take().iter().map(|s| s.0).collect())
+    }
+
+    #[test]
+    fn a_painted_file_that_names_no_filament() {
+        let f = crate::filament::filament;
+        let painted = square(1, "", "paint_color=\"8\"", "paint_color=\"0C\"") + &square(2, "", "", "");
+        // (what is not painted is printed with the first)
+        let mut want = vec![(f(1), 16.0), (f(2), 8.0), (f(3), 8.0)];
+        want.sort_by(|a, b| b.0.cmp(&a.0));
+        assert_eq!(named(&painted, &[]), (want, vec![1, 2, 3]));
+        // a model nobody painted has no colours at all
+        assert_eq!(named(&square(1, "", "", ""), &[]), (vec![], vec![]));
+        // two objects of which the settings say the filaments, but not their colours
+        let parts = br#"<config><object id="2"><metadata key="extruder" value="2"/></object></config>"#;
+        assert_eq!(named(&(square(1, "", "", "") + &square(2, "", "", "")), &[("Metadata/model_settings.config", parts)]).1, [1, 2]);
+    }
+
+    #[test]
+    fn a_painted_files_colours_are_found_wherever_a_slicer_left_them() {
+        let painted = square(1, "", "paint_color=\"8\"", "paint_color=\"4\"");
+        let want = (vec![(RED, 8.0), (BLUE, 8.0)], vec![]);
+        for (name, data) in [
+            ("Metadata/project_settings.config", br##"{ "filament_colour": ["#FF0000", "#0000FF"] }"##.as_slice()),
+            ("Metadata/project_settings.config", br##"{ "filament_colour": [""], "extruder_colour" : ["#FF0000", "#0000FF"] }"##),
+            ("Metadata/Slic3r.config", b"; filament_colour = #FF0000;#0000FF\n"),
+            ("Metadata/other.ini", b"bed = 1\nextruder_colour = #FF0000;#0000FF\n"),
+            ("Metadata/slice_info.config", br##"<config><plate><filament id="1" type="PLA" color="#FF0000"/><filament id="2" color="#0000FF"/></plate></config>"##),
+            ("Metadata/plate_1.json", br##"{"filament_colors":["#0000FF","#FF0000"],"filament_ids":[1,0]}"##),
+            ("Metadata/plate_1.gcode", b"; HEADER\n; filament_colour = #FF0000;#0000FF\nG1 X1\n"),
+        ] {
+            assert_eq!(named(&painted, &[(name, data)]), want, "{name}");
+        }
+        // the standard's own list of materials, but only one that has them all
+        let materials = r##"<basematerials id="9"><base name="a" displaycolor="#FF0000"/><base name="b" displaycolor="#0000FF"/></basematerials>"##;
+        assert_eq!(named(&(materials.to_string() + &painted), &[]), want);
+        assert_eq!(named(&(materials.to_string() + &painted.replace("\"8\"", "\"0C\"")), &[]).1, [1, 3]);
+        // one more than the settings have
+        let got = named(&painted.replace("\"8\"", "\"0C\""), &[("Metadata/project_settings.config", br##"{ "filament_colour": ["#FF0000", "#0000FF"] }"##)]);
+        assert!(got.0.contains(&(RED, 8.0)) && got.1 == [3], "{got:?}");
+    }
+
     #[test]
     fn a_painted_triangles_pieces() {
         let t = [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 4.0, 0.0]];
@@ -942,9 +1119,9 @@ mod tests {
         }
         // a part that unpacks to more than is allowed
         let zeros = pack(&[("3D/3dmodel.model", &vec![b' '; 3 << 20])]);
-        assert!(zeros.len() < 1 << 16 && matches!(read(&zeros, 1 << 20, &AtomicBool::new(false)), Err(Error::TooBig)));
-        assert!(matches!(read(&zeros, 1 << 30, &AtomicBool::new(true)), Err(Error::Cancelled)));
-        assert!(matches!(read(b"PK\x03\x04 no zip", 1 << 30, &AtomicBool::new(false)), Err(Error::Io(_))));
+        assert!(zeros.len() < 1 << 16 && matches!(from(&zeros, 1 << 20, &AtomicBool::new(false)), Err(Error::TooBig)));
+        assert!(matches!(from(&zeros, 1 << 30, &AtomicBool::new(true)), Err(Error::Cancelled)));
+        assert!(matches!(from(b"PK\x03\x04 no zip", 1 << 30, &AtomicBool::new(false)), Err(Error::Io(_))));
         assert!(open(&[("notes.txt", b"hello")]).unwrap().0.is_empty());
     }
 

@@ -7,22 +7,29 @@
 //! Everything here is pure: no window, no platform calls, no `unsafe`. It blocks, so it is called off the interface thread.
 
 mod amf;
+mod blend;
 mod curved;
 mod cut;
 mod dae;
 mod fbx;
+mod filament;
+mod gcode;
 mod gltf;
 mod near;
 mod obj;
 mod off;
 mod paint;
+pub mod pace;
 mod parse;
 mod ply;
 mod raster;
+mod shape;
+mod source;
 mod space;
 mod step;
 mod studio;
 mod three_mf;
+mod zstd;
 
 use std::io::Read;
 use std::path::Path;
@@ -35,8 +42,12 @@ pub use raster::{Camera, Picture, Quality, Up, render, render_until};
 
 use near::Near;
 
+pub use filament::{FILAMENT_COLOURS, filament, filaments_from, filaments_with, hsv, read_filaments, rgb, save_filament, set_filaments};
+pub use near::Give;
+pub use source::{Source, source, source_of};
+
 /// The extensions this crate reads (lower case).
-pub const EXTENSIONS: &[&str] = &["stl", "obj", "3mf", "ply", "off", "amf", "gltf", "glb", "dae", "3ds", "fbx", "step", "stp"];
+pub const EXTENSIONS: &[&str] = &["stl", "obj", "3mf", "ply", "off", "amf", "gltf", "glb", "dae", "3ds", "fbx", "step", "stp", "blend", "gcode", "gco", "g", "nc", "ngc", "bgcode"];
 
 /// The largest file the preview opens. A model takes about as much memory as a binary STL file of it.
 /// (Of those that are packed, or name other files, it is also the most that is unpacked or read of these.)
@@ -63,6 +74,8 @@ pub struct Mesh {
     pub radius: f32,
     /// Which way is up in this kind of file.
     pub up: Up,
+    /// The filaments the file gives only numbers for, and the colours they have here ([`set_filaments`]).
+    pub slots: Vec<(u32, u32)>,
 }
 
 #[derive(Debug)]
@@ -143,6 +156,8 @@ pub fn is_mesh(ext: &str, head: &[u8]) -> bool {
         "3ds" => studio::is_3ds_head(head),
         "fbx" => fbx::is_fbx_head(head),
         "step" | "stp" => step::is_step_head(head),
+        "blend" => blend::is_blend_head(head),
+        "gcode" | "gco" | "g" | "nc" | "ngc" | "bgcode" => gcode::is_gcode_head(head),
         _ => false,
     }
 }
@@ -210,7 +225,14 @@ fn load_here(path: &Path, max_file: u64, cancel: &AtomicBool) -> Result<Mesh, Er
     Mesh::read(&ext, &data, path.parent(), max_file, cancel)
 }
 
+/// (a browser: there are no files, see [`Mesh::with`])
+#[cfg(not(any(windows, unix)))]
+fn read_at(_: &std::fs::File, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 /// Fills `to` from a place in the file.
+#[cfg(any(windows, unix))]
 fn read_at(file: &std::fs::File, mut at: u64, mut to: &mut [u8]) -> std::io::Result<()> {
     while !to.is_empty() {
         #[cfg(windows)]
@@ -252,15 +274,23 @@ pub fn glimpse(path: &Path, cancel: &AtomicBool) -> Option<Mesh> {
     Some(Mesh { count, ..Mesh::new(tris, Up::Z)? })
 }
 
-/// The picture of the model a slicer saved in the file, at most `size` wide and high; `None` when there is none (only 3MF has one).
+/// Whether files of this kind may have a small picture of the model in them, see [`saved_picture`]. (`ext` in lower case)
+pub fn may_have_picture(ext: &str) -> bool {
+    matches!(ext, "3mf" | "blend" | "gcode" | "gco" | "bgcode")
+}
+
+/// The picture of the model a slicer or Blender saved in the file, at most `size` wide and high; `None` when there is none.
 ///
 /// WHY a list of files shows nothing else of a model: to draw one its whole file has to be read, and a folder of them would be read
 /// from end to end just by being looked at. A model is read when it is selected, by the preview.
 pub fn saved_picture(path: &Path, size: u32) -> Option<Picture> {
-    if ext_of(path) != "3mf" {
-        return None;
-    }
-    let img = three_mf::saved_picture(std::io::BufReader::new(std::fs::File::open(path).ok()?))?;
+    let open = || std::fs::File::open(path).ok();
+    let img = match ext_of(path).as_str() {
+        "3mf" => three_mf::saved_picture(std::io::BufReader::new(open()?))?,
+        "blend" => blend::saved_picture(open()?)?,
+        "gcode" | "gco" | "bgcode" => gcode::saved_picture(open()?)?,
+        _ => return None,
+    };
     let size = size.clamp(16, 2048);
     let img = if img.width().max(img.height()) > size { img.thumbnail(size, size) } else { img };
     let (width, height, mut data) = (img.width(), img.height(), img.into_rgba8().into_raw());
@@ -274,9 +304,19 @@ impl Mesh {
         Mesh::read(ext, data, None, MAX_FILE, &AtomicBool::new(false))
     }
 
+    /// The same for a program that has no disk to read (a web page): `give` is asked for the files beside the model that it names for its
+    /// colours or its shape. One that is not there is left out, as it is from a folder.
+    pub fn with(ext: &str, data: &[u8], give: Give) -> Result<Mesh, Error> {
+        let go = AtomicBool::new(false);
+        Mesh::read_near(ext, data, &Near::giving(give, &go, MAX_FILE), MAX_FILE, &go)
+    }
+
     /// `dir`: where the files are that the model names.
     fn read(ext: &str, data: &[u8], dir: Option<&Path>, max: u64, cancel: &AtomicBool) -> Result<Mesh, Error> {
-        let near = Near::new(dir, cancel, max);
+        Mesh::read_near(ext, data, &Near::new(dir, cancel, max), max, cancel)
+    }
+
+    fn read_near(ext: &str, data: &[u8], near: &Near, max: u64, cancel: &AtomicBool) -> Result<Mesh, Error> {
         let plain = |tris: Vec<Tri>| {
             let count = tris.len();
             (tris, Vec::new(), count)
@@ -284,23 +324,25 @@ impl Mesh {
         let ((tris, colours, count), up) = match ext {
             // printers and CAD programs, STL's home, have Z up; OBJ comes from modelling programs, where it is Y
             "stl" => (plain(parse::stl(data, cancel)), Up::Z),
-            "obj" => (obj::read(data, &near, max).unwrap_or_else(|| Ok(plain(parse::obj(data, cancel))))?, Up::Y),
-            "3mf" => (three_mf::read(data, max, cancel)?, Up::Z),
+            "obj" => (obj::read(data, near, max).unwrap_or_else(|| Ok(plain(parse::obj(data, cancel))))?, Up::Y),
+            "3mf" => (three_mf::read(data, near, max)?, Up::Z),
             // (nothing says it for these two: the scans everybody knows stand on their Y)
-            "ply" => (ply::read(data, &near, max)?, Up::Y),
-            "off" => (off::read(data, &near, max)?, Up::Y),
-            "amf" => (amf::read(data, &near, max)?, Up::Z),
-            "gltf" | "glb" => (gltf::read(data, &near, max)?, Up::Y),
-            "3ds" => (studio::read(data, &near, max)?, Up::Z),
-            "dae" => dae::read(data, &near, max)?,
-            "fbx" => fbx::read(data, &near, max)?,
-            "step" | "stp" => (step::read(data, &near, max)?, Up::Z),
+            "ply" => (ply::read(data, near, max)?, Up::Y),
+            "off" => (off::read(data, near, max)?, Up::Y),
+            "amf" => (amf::read(data, near, max)?, Up::Z),
+            "gltf" | "glb" => (gltf::read(data, near, max)?, Up::Y),
+            "3ds" => (studio::read(data, near, max)?, Up::Z),
+            "dae" => dae::read(data, near, max)?,
+            "fbx" => fbx::read(data, near, max)?,
+            "step" | "stp" => (step::read(data, near, max)?, Up::Z),
+            "blend" => (blend::read(data, near, max)?, Up::Z),
+            "gcode" | "gco" | "g" | "nc" | "ngc" | "bgcode" => (gcode::read(data, near, max)?, Up::Z),
             _ => return Err(Error::Empty),
         };
         going(cancel)?;
         let mesh = Mesh::new(tris, up).ok_or(Error::Empty)?;
         going(cancel)?;
-        Ok(Mesh { colours, count, ..mesh })
+        Ok(Mesh { colours, count, slots: near.slots.take(), ..mesh })
     }
 
     fn new(tris: Vec<Tri>, up: Up) -> Option<Mesh> {
@@ -328,7 +370,7 @@ impl Mesh {
             .reduce(|| 0.0, f32::max);
         let radius = far.sqrt();
         // a single point many times over, or numbers too big to square
-        (radius > 0.0 && radius.is_finite()).then_some(Mesh { count: tris.len(), tris, colours: Vec::new(), min, max, radius, up })
+        (radius > 0.0 && radius.is_finite()).then_some(Mesh { count: tris.len(), tris, colours: Vec::new(), min, max, radius, up, slots: Vec::new() })
     }
 
     /// The same model with far fewer triangles, to turn a scan of millions smoothly: all corners in one cell of a fine grid become one
@@ -396,7 +438,7 @@ impl Mesh {
             })
             .collect();
         let colours = if self.colours.is_empty() { Vec::new() } else { left.iter().map(|(_, i)| self.colours[*i as usize]).collect() };
-        Some(Mesh { tris, colours, count: self.count, min: self.min, max: self.max, radius: self.radius, up: self.up })
+        Some(Mesh { tris, colours, count: self.count, min: self.min, max: self.max, radius: self.radius, up: self.up, slots: self.slots.clone() })
     }
 
     /// Width, depth and height in the file's own units (STL and OBJ do not say which; millimetres are usual).
