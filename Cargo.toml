@@ -1,0 +1,11 @@
+[package]
+name = "rf-mesh"
+description = "3D models for the preview: reads STL and OBJ files and draws them on the CPU"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rayon.workspace = true
+memchr = "2"
