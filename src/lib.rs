@@ -6,6 +6,8 @@
 //!
 //! Everything here is pure: no window, no platform calls, no `unsafe`. It blocks, so it is called off the interface thread.
 
+#![forbid(unsafe_code)]
+
 mod amf;
 mod blend;
 mod curved;
@@ -45,6 +47,11 @@ use near::Near;
 pub use filament::{FILAMENT_COLOURS, filament, filaments_from, filaments_with, hsv, read_filaments, rgb, save_filament, set_filaments};
 pub use near::Give;
 pub use source::{Source, source, source_of};
+
+/// (so that the example in the readme is tried with the tests)
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 /// The extensions this crate reads (lower case).
 pub const EXTENSIONS: &[&str] = &["stl", "obj", "3mf", "ply", "off", "amf", "gltf", "glb", "dae", "3ds", "fbx", "step", "stp", "blend", "gcode", "gco", "g", "nc", "ngc", "bgcode"];

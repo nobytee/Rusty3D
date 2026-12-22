@@ -1,9 +1,14 @@
 [package]
 name = "rf-mesh"
-description = "3D models for a preview: reads STL, OBJ, 3MF, PLY, OFF, AMF, glTF, DAE, 3DS, FBX, STEP, Blender and G-code files and draws them on the CPU"
+description = "Reads 3D models (STL, OBJ, 3MF, PLY, OFF, AMF, glTF, DAE, 3DS, FBX, STEP, Blender, G-code) and draws them on the CPU"
 version = "1.3.3"
 edition = "2024"
 license = "MIT"
+# (what `zip` and `aes` ask for)
+rust-version = "1.89"
+readme = "README.md"
+keywords = ["3d", "3mf", "gcode", "stl", "renderer"]
+categories = ["graphics", "rendering", "parser-implementations"]
 publish = false
 
 [dependencies]

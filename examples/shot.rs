@@ -1,4 +1,4 @@
-//! Draws a model into a picture and says how long each step took: `shot <file> [size] [out.pam]`.
+//! Draws a model into a picture and says how long each step took: `shot <file> [size] [out.png]`.
 
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -47,8 +47,6 @@ fn main() {
         cam.up = mesh.up;
         let mut p = render(&mesh, &cam, size, size, Quality::Fine);
         p.data.chunks_exact_mut(4).for_each(|c| c.swap(0, 2));
-        let mut file = format!("P7\nWIDTH {size}\nHEIGHT {size}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n").into_bytes();
-        file.extend(p.data);
-        std::fs::write(out, file).unwrap();
+        image::save_buffer(out, &p.data, size, size, image::ColorType::Rgba8).unwrap();
     }
 }

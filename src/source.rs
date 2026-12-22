@@ -22,7 +22,7 @@ pub enum Source {
     Binary,
 }
 
-/// (It reads the file, and unpacks up to [`MOST`]: not on the interface thread.)
+/// (It reads the file, and unpacks up to 256 MB: not on the interface thread.)
 pub fn source(path: &Path) -> std::io::Result<Source> {
     Ok(source_of(&crate::ext_of(path), std::fs::File::open(path)?))
 }
