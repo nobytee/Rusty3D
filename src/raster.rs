@@ -4,9 +4,11 @@
 //! (most of a dense scan seen from afar) dropping out on the way. Then every strip is drawn by one thread with its own part of the
 //! depth buffer, so nothing is locked and the picture is the same on any number of cores.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rayon::prelude::*;
 
-use crate::{Mesh, Tri};
+use crate::{Mesh, PLAIN, Tri, aside};
 
 /// Which axis of the file points up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +59,10 @@ impl Camera {
 
     /// Zoom and place so that the model fills the picture, seen from where it is seen now.
     pub fn frame(&mut self, mesh: &Mesh, width: u32, height: u32) {
+        aside(|| self.frame_here(mesh, width, height));
+    }
+
+    fn frame_here(&mut self, mesh: &Mesh, width: u32, height: u32) {
         const FILL: f32 = 0.9;
         self.zoom = 1.0;
         self.pan = [0.0; 2];
@@ -170,24 +176,43 @@ const NOTHING: f32 = 0.0;
 
 /// Draws the model on a transparent ground.
 pub fn render(mesh: &Mesh, cam: &Camera, width: u32, height: u32, quality: Quality) -> Picture {
+    render_until(mesh, cam, width, height, quality, &AtomicBool::new(false)).unwrap_or(Picture { width: 0, height: 0, data: Vec::new() })
+}
+
+/// The same, but given up once `stop` is set: the smooth picture of a very large model takes a good part of a second, and a hand that
+/// begins to turn it meanwhile does not wait for that.
+pub fn render_until(mesh: &Mesh, cam: &Camera, width: u32, height: u32, quality: Quality, stop: &AtomicBool) -> Option<Picture> {
+    aside(|| render_here(mesh, cam, width, height, quality, stop))
+}
+
+fn render_here(mesh: &Mesh, cam: &Camera, width: u32, height: u32, quality: Quality, stop: &AtomicBool) -> Option<Picture> {
+    let go = || !stop.load(Ordering::Relaxed);
     let (width, height) = (width.clamp(1, 8192), height.clamp(1, 8192));
     // (four samples of a very large window would take more memory than the model)
     let n = if quality == Quality::Fine && (width as u64) * (height as u64) <= 12_000_000 { 2 } else { 1 };
     let (w, h) = ((width * n) as usize, (height * n) as usize);
     let view = View::new(mesh, cam, w as u32, h as u32);
 
-    let tone = tone();
+    let ink = Ink::new();
     let strips = h.div_ceil(STRIP);
-    let run = (mesh.tris.len() / (rayon::current_num_threads() * 4)).clamp(1 << 12, 1 << 18);
-    let sorted: Vec<Vec<Vec<Flat>>> = mesh.tris.par_chunks(run).map(|tris| sort(tris, &view, &tone, w, h, strips)).collect();
+    let run = (mesh.tris.len() / (rayon::current_num_threads() * 4)).clamp(1 << 12, 1 << 16);
+    let sorted: Vec<Vec<Vec<Flat>>> = mesh
+        .tris
+        .par_chunks(run)
+        .enumerate()
+        .map(|(i, tris)| go().then(|| sort(tris, mesh.colours.get(i * run..).unwrap_or_default(), &view, &ink, w, h, strips)))
+        .collect::<Option<_>>()?;
 
     let mut depth = vec![NOTHING; w * h];
     let mut colour = vec![0u32; w * h];
     depth.par_chunks_mut(w * STRIP).zip(colour.par_chunks_mut(w * STRIP)).enumerate().for_each(|(s, (depth, colour))| {
-        for t in sorted.iter().flat_map(|run| &run[s]) {
-            draw(t, w, s * STRIP, depth, colour);
+        for run in sorted.iter().take_while(|_| go()) {
+            run[s].iter().for_each(|t| draw(t, w, s * STRIP, depth, colour));
         }
     });
+    if !go() {
+        return None;
+    }
 
     let mut data = vec![0u8; (width * height * 4) as usize];
     data.par_chunks_mut(width as usize * 4 * 16).enumerate().for_each(|(i, rows)| {
@@ -203,7 +228,7 @@ pub fn render(mesh: &Mesh, cam: &Camera, width: u32, height: u32, quality: Quali
             }
         }
     });
-    Picture { width, height, data }
+    Some(Picture { width, height, data })
 }
 
 /// Four samples as one pixel: the colour of those that hit something, as solid as many as there are.
@@ -223,10 +248,10 @@ fn mean(samples: [u32; 4]) -> [u8; 4] {
 }
 
 /// Turns a run of triangles to the view and puts each into the strips it touches.
-fn sort(tris: &[Tri], view: &View, tone: &Tone, w: usize, h: usize, strips: usize) -> Vec<Vec<Flat>> {
+fn sort(tris: &[Tri], colours: &[u32], view: &View, ink: &Ink, w: usize, h: usize, strips: usize) -> Vec<Vec<Flat>> {
     let mut out: Vec<Vec<Flat>> = (0..strips).map(|_| Vec::new()).collect();
     let (wf, hf) = (w as f32, h as f32);
-    for t in tris {
+    for (i, t) in tris.iter().enumerate() {
         let v = t.map(|p| view.turn(p));
         let p = v.map(|v| {
             let [x, y, near] = view.project(v);
@@ -246,7 +271,7 @@ fn sort(tris: &[Tri], view: &View, tone: &Tone, w: usize, h: usize, strips: usiz
         if !(top <= bottom) {
             continue;
         }
-        let flat = Flat { x, y, near: [p[0][2], p[1][2], p[2][2]], colour: shade(&v, tone) };
+        let flat = Flat { x, y, near: [p[0][2], p[1][2], p[2][2]], colour: shade(&v, colours.get(i).copied().unwrap_or(PLAIN), ink) };
         for s in &mut out[top as usize / STRIP..=bottom as usize / STRIP] {
             s.push(flat);
         }
@@ -254,16 +279,26 @@ fn sort(tris: &[Tri], view: &View, tone: &Tone, w: usize, h: usize, strips: usiz
     out
 }
 
-/// Light to a byte of colour, brightened in the dark parts as a screen wants it. A table: a power for each
-/// triangle adds up in a dense model.
-type Tone = [u8; 1024];
+/// Tables: a power for each triangle adds up in a dense model.
+struct Ink {
+    /// Light to a byte of colour, brightened in the dark parts as a screen wants it.
+    tone: [u8; 1024],
+    /// The way back: how much light a byte of the file's colour throws back. (Black throws back a little too, or a black model would
+    /// have no shape, and all of them a little more than they are given, as most of a body does not face the light.)
+    light: [f32; 256],
+}
 
-fn tone() -> Tone {
-    std::array::from_fn(|i| ((i as f32 / 1023.0).powf(1.0 / 1.35) * 255.0) as u8)
+impl Ink {
+    fn new() -> Ink {
+        Ink {
+            tone: std::array::from_fn(|i| ((i as f32 / 1023.0).powf(1.0 / 1.35) * 255.0) as u8),
+            light: std::array::from_fn(|i| 0.03 + 1.12 * (i as f32 / 255.0).powf(1.35)),
+        }
+    }
 }
 
 /// The triangle's one colour, lit from beside the eye. Both sides are lit alike: many files have some triangles the wrong way round.
-fn shade(v: &[[f32; 3]; 3], tone: &Tone) -> u32 {
+fn shade(v: &[[f32; 3]; 3], own: u32, ink: &Ink) -> u32 {
     let e = |i: usize| -> [f32; 3] { std::array::from_fn(|k| v[i][k] - v[0][k]) };
     let (a, b) = (e(1), e(2));
     let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -280,7 +315,8 @@ fn shade(v: &[[f32; 3]; 3], tone: &Tone) -> u32 {
     let sky = 0.5 + 0.5 * n[1];
     let light = 0.16 + 0.14 * sky + 0.62 * key + 0.20 * fill;
     // blue, green, red
-    let c = [0.86f32, 0.78, 0.70].map(|c| tone[(((c * light + 0.10 * gleam) * 1023.0) as usize).min(1023)] as u32);
+    let own = if own == PLAIN { [0.86f32, 0.78, 0.70] } else { [own, own >> 8, own >> 16].map(|c| ink.light[(c & 0xff) as usize]) };
+    let c = own.map(|c| ink.tone[(((c * light + 0.10 * gleam) * 1023.0) as usize).min(1023)] as u32);
     0xff00_0000 | c[2] << 16 | c[1] << 8 | c[0]
 }
 
@@ -454,6 +490,30 @@ mod tests {
         assert_eq!(one.data, other.data);
         let at = |x: usize, y: usize| &one.data[(y * 101 + x) * 4..][..4];
         assert_ne!(at(50, 50), at(28, 72), "the triangle in front has a shade of its own");
+    }
+
+    /// Each side of a box in a colour of its own: the picture has that colour there, whole and as the coarse stand-in.
+    #[test]
+    fn a_coloured_model_is_drawn_in_its_colours() {
+        let mut m = cuboid([1.0, 1.0, 1.0], Up::Z);
+        // (below, above, front, back, left, right)
+        m.colours = [0x000000, 0xffffff, 0xff0000, 0x00ff00, 0x0000ff, PLAIN].iter().flat_map(|c| [*c; 2]).collect();
+        for m in [&m, &m.coarse()] {
+            let mut cam = Camera::new(Up::Z);
+            let mut seen = |yaw: f32, pitch: f32| {
+                (cam.yaw, cam.pitch) = (yaw, pitch);
+                let p = render(m, &cam, 41, 41, Quality::Fine);
+                let c = &p.data[(20 * 41 + 20) * 4..][..4];
+                [c[2], c[1], c[0]].map(i32::from)
+            };
+            use std::f32::consts::{FRAC_PI_2, PI};
+            let ([r, g, b], [r2, g2, b2]) = (seen(0.0, 0.0), seen(PI, 0.0));
+            assert!(r > 150 && g < 60 && b < 60 && g2 > 150 && r2 < 60 && b2 < 60, "{:?} {:?}", [r, g, b], [r2, g2, b2]);
+            let sides = [seen(FRAC_PI_2, 0.0), seen(-FRAC_PI_2, 0.0)];
+            assert!(sides.iter().any(|[r, _, b]| *b > 150 && *r < 60) && sides.iter().any(|[r, g, b]| r < g && g < b && *r > 100), "{sides:?}");
+            let (above, below) = (seen(0.0, FRAC_PI_2), seen(0.0, -FRAC_PI_2));
+            assert!(above.iter().all(|c| *c > 180) && below.iter().all(|c| (1..90).contains(c)), "{above:?} {below:?}");
+        }
     }
 
     #[test]

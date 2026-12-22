@@ -1,4 +1,4 @@
-//! 3D models for the preview: reads STL (binary and text) and OBJ files and draws them into a picture.
+//! 3D models for the preview: reads the usual files of them (see [`EXTENSIONS`]) with their colours and draws them into a picture.
 //!
 //! WHY a renderer of our own on the CPU: GPUI has no 3D pass to draw into, and a second graphics device only for a preview would have
 //! to be started, kept and lost. This needs no driver, looks the same on Windows, Linux and ARM64, and the
@@ -6,34 +6,57 @@
 //!
 //! Everything here is pure: no window, no platform calls, no `unsafe`. It blocks, so it is called off the interface thread.
 
+mod amf;
+mod curved;
+mod cut;
+mod dae;
+mod fbx;
+mod gltf;
+mod near;
+mod obj;
+mod off;
+mod paint;
 mod parse;
+mod ply;
 mod raster;
+mod space;
+mod step;
+mod studio;
+mod three_mf;
 
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
 
-pub use parse::{is_obj_head, is_stl_head};
-pub use raster::{Camera, Picture, Quality, Up, render};
+pub use raster::{Camera, Picture, Quality, Up, render, render_until};
+
+use near::Near;
 
 /// The extensions this crate reads (lower case).
-pub const EXTENSIONS: &[&str] = &["stl", "obj"];
+pub const EXTENSIONS: &[&str] = &["stl", "obj", "3mf", "ply", "off", "amf", "gltf", "glb", "dae", "3ds", "fbx", "step", "stp"];
 
 /// The largest file the preview opens. A model takes about as much memory as a binary STL file of it.
+/// (Of those that are packed, or name other files, it is also the most that is unpacked or read of these.)
 pub const MAX_FILE: u64 = 2 << 30;
-/// The largest file a thumbnail is made of: a folder of scans must not read gigabytes just by being looked at.
-pub const MAX_THUMBNAIL_FILE: u64 = 256 << 20;
 
 /// How much of a file [`is_mesh`] wants to see.
 pub const HEAD_LEN: usize = 16 * 1024;
 
 pub type Tri = [[f32; 3]; 3];
 
+/// The colour of a triangle that has none: it is drawn in the grey of a model without colours.
+pub const PLAIN: u32 = u32::MAX;
+
 /// A model as plain triangles: every one carries its three corners, so drawing walks the memory front to back.
 pub struct Mesh {
     pub tris: Vec<Tri>,
+    /// Each triangle's colour as `0xRRGGBB`, or [`PLAIN`]; empty when the file has none.
+    pub colours: Vec<u32>,
+    /// How many triangles the file has. `tris` has more when some were cut for the colours on them.
+    pub count: usize,
     pub min: [f32; 3],
     pub max: [f32; 3],
     /// The distance of the farthest corner from the middle of the box.
@@ -48,6 +71,8 @@ pub enum Error {
     TooBig,
     /// No triangle in it: not a model, or one of points and lines only.
     Empty,
+    /// The format is one of ours, but this file is written in a way we do not read (packed by Draco, for one).
+    Unsupported,
     /// The caller does not want it any more.
     Cancelled,
 }
@@ -58,6 +83,7 @@ impl std::fmt::Display for Error {
             Error::Io(e) => e.fmt(f),
             Error::TooBig => f.write_str("the file is too big for a preview"),
             Error::Empty => f.write_str("the file has no triangles"),
+            Error::Unsupported => f.write_str("the file is written in a way that is not supported"),
             Error::Cancelled => f.write_str("cancelled"),
         }
     }
@@ -71,12 +97,52 @@ impl From<std::io::Error> for Error {
     }
 }
 
+/// An error once `cancel` is set. Asked often while a file is read: whoever clicks on wants the memory back at once.
+pub(crate) fn going(cancel: &AtomicBool) -> Result<(), Error> {
+    if cancel.load(Ordering::Relaxed) { Err(Error::Cancelled) } else { Ok(()) }
+}
+
+static CALM: OnceLock<fn()> = OnceLock::new();
+
+/// What each thread of ours does first: the program lowers its priority there, which this crate has no call for. Said once, before the
+/// first model.
+pub fn calm_threads(how: fn()) {
+    let _ = CALM.set(how);
+}
+
+fn threads(n: usize, name: &'static str) -> Option<rayon::ThreadPool> {
+    let calm = |_| CALM.get().copied().unwrap_or(|| ())();
+    rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(move |i| format!("rf-{name}-{i}")).start_handler(calm).build().ok()
+}
+
+/// Does the work on threads of our own. WHY not on those everybody shares: a large model keeps all of them busy for a second, and with
+/// one on every core neither the window's own thread nor the one that puts the windows on the screen got its turn: the whole
+/// interface stuttered while a model was read or drawn.
+pub(crate) fn aside<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    match POOL.get_or_init(|| threads(cores.saturating_sub((cores / 6).max(1)).max(1), "mesh")) {
+        Some(p) => p.install(work),
+        None => work(),
+    }
+}
+
 /// Whether a file of this extension that begins with `head` is a model. The extension alone does not say: `.obj` is also what a C
-/// compiler writes, and `.stl` a subtitle format.
+/// compiler writes, `.stl` a subtitle format, and `.3ds` a game.
 pub fn is_mesh(ext: &str, head: &[u8]) -> bool {
     match ext {
-        "stl" => is_stl_head(head),
-        "obj" => is_obj_head(head),
+        "stl" => parse::is_stl_head(head),
+        "obj" => parse::is_obj_head(head),
+        "3mf" => three_mf::is_3mf_head(head),
+        "ply" => ply::is_ply_head(head),
+        "off" => off::is_off_head(head),
+        "amf" => amf::is_amf_head(head),
+        // (either is found under the other's name)
+        "gltf" | "glb" => gltf::is_gltf_head(head) || gltf::is_glb_head(head),
+        "dae" => dae::is_dae_head(head),
+        "3ds" => studio::is_3ds_head(head),
+        "fbx" => fbx::is_fbx_head(head),
+        "step" | "stp" => step::is_step_head(head),
         _ => false,
     }
 }
@@ -87,11 +153,20 @@ fn ext_of(path: &Path) -> String {
 
 /// Whether the extension is one of ours (the content may still say no, see [`is_mesh`]).
 pub fn handles(path: &Path) -> bool {
-    EXTENSIONS.contains(&ext_of(path).as_str())
+    handles_ext(&ext_of(path))
 }
 
-/// Reads a model. `cancel` stops it between two reads.
+/// (`ext` in lower case)
+pub fn handles_ext(ext: &str) -> bool {
+    EXTENSIONS.contains(&ext)
+}
+
+/// Reads a model, and the files beside it that it names for its colours. `cancel` stops it within a few milliseconds, wherever it is.
 pub fn load(path: &Path, max_file: u64, cancel: &AtomicBool) -> Result<Mesh, Error> {
+    aside(|| load_here(path, max_file, cancel))
+}
+
+fn load_here(path: &Path, max_file: u64, cancel: &AtomicBool) -> Result<Mesh, Error> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     if len > max_file {
@@ -104,42 +179,128 @@ pub fn load(path: &Path, max_file: u64, cancel: &AtomicBool) -> Result<Mesh, Err
     if !is_mesh(&ext, &data) {
         return Err(Error::Empty);
     }
-    const STEP: u64 = 8 << 20;
+    // a big one by several threads, each its own part: an SSD gives a file faster that way, and the memory is made ready by all of
+    // them (a disk that turns gets few enough requests to put them in order)
+    const BIG: u64 = 32 << 20;
+    const PART: usize = 8 << 20;
+    if len > BIG {
+        drop(data);
+        let mut data = vec![0u8; len as usize];
+        let readers = threads(4, "mesh-read").ok_or_else(|| Error::Io(std::io::ErrorKind::OutOfMemory.into()))?;
+        readers.install(|| {
+            data.par_chunks_mut(PART).with_max_len(1).enumerate().try_for_each(|(i, part)| {
+                for (j, step) in part.chunks_mut(1 << 20).enumerate() {
+                    going(cancel)?;
+                    read_at(&file, ((i * PART) + (j << 20)) as u64, step)?;
+                }
+                Ok::<_, Error>(())
+            })
+        })?;
+        return Mesh::read(&ext, &data, path.parent(), max_file, cancel);
+    }
+    const STEP: u64 = 1 << 20;
     // (never more than `max_file`, also of a file that grows while it is read)
     while (data.len() as u64) < max_file {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error::Cancelled);
-        }
+        going(cancel)?;
         if (&mut file).take(STEP).read_to_end(&mut data)? == 0 {
             break;
         }
     }
-    if cancel.load(Ordering::Relaxed) {
-        return Err(Error::Cancelled);
-    }
-    Mesh::from_bytes(&ext, &data)
+    going(cancel)?;
+    Mesh::read(&ext, &data, path.parent(), max_file, cancel)
 }
 
-/// A square picture of the file for a thumbnail, on a transparent ground; `None` when it is no model we can draw.
-pub fn thumbnail(path: &Path, size: u32) -> Option<Picture> {
-    if !handles(path) {
+/// Fills `to` from a place in the file.
+fn read_at(file: &std::fs::File, mut at: u64, mut to: &mut [u8]) -> std::io::Result<()> {
+    while !to.is_empty() {
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(file, to, at)?;
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(file, to, at)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        at += n as u64;
+        to = &mut to[n..];
+    }
+    Ok(())
+}
+
+/// A rough look at a big model from a small part of its file, ready in a few milliseconds: what is shown while [`load`] reads the
+/// whole. Only for a binary STL, whose triangles can be found without reading those before them; `None` for all others.
+pub fn glimpse(path: &Path, cancel: &AtomicBool) -> Option<Mesh> {
+    const FROM: u64 = 200 << 20;
+    // (a disk that turns, or one far away, takes its time for each place: there it is given up)
+    const PATIENCE: std::time::Duration = std::time::Duration::from_millis(250);
+    let started = std::time::Instant::now();
+    if ext_of(path) != "stl" {
         return None;
     }
-    let mesh = load(path, MAX_THUMBNAIL_FILE, &AtomicBool::new(false)).ok()?;
+    let len = std::fs::metadata(path).ok()?.len();
+    if !(FROM..=MAX_FILE).contains(&len) {
+        return None;
+    }
+    let open = || {
+        let file = std::fs::File::open(path).ok()?;
+        Some(move |at: u64, to: &mut [u8]| {
+            (started.elapsed() < PATIENCE).then_some(())?;
+            read_at(&file, at, to).ok()
+        })
+    };
+    let (tris, count) = aside(|| parse::stl_glimpse(len, open, cancel))?;
+    (started.elapsed() < PATIENCE && going(cancel).is_ok()).then_some(())?;
+    Some(Mesh { count, ..Mesh::new(tris, Up::Z)? })
+}
+
+/// The picture of the model a slicer saved in the file, at most `size` wide and high; `None` when there is none (only 3MF has one).
+///
+/// WHY a list of files shows nothing else of a model: to draw one its whole file has to be read, and a folder of them would be read
+/// from end to end just by being looked at. A model is read when it is selected, by the preview.
+pub fn saved_picture(path: &Path, size: u32) -> Option<Picture> {
+    if ext_of(path) != "3mf" {
+        return None;
+    }
+    let img = three_mf::saved_picture(std::io::BufReader::new(std::fs::File::open(path).ok()?))?;
     let size = size.clamp(16, 2048);
-    Some(render(&mesh, &Camera::framed(&mesh, size, size), size, size, Quality::Fine))
+    let img = if img.width().max(img.height()) > size { img.thumbnail(size, size) } else { img };
+    let (width, height, mut data) = (img.width(), img.height(), img.into_rgba8().into_raw());
+    data.chunks_exact_mut(4).for_each(|c| c.swap(0, 2));
+    Some(Picture { width, height, data })
 }
 
 impl Mesh {
-    /// `ext` is `stl` or `obj`.
+    /// `ext` is one of [`EXTENSIONS`].
     pub fn from_bytes(ext: &str, data: &[u8]) -> Result<Mesh, Error> {
-        let (tris, up) = match ext {
+        Mesh::read(ext, data, None, MAX_FILE, &AtomicBool::new(false))
+    }
+
+    /// `dir`: where the files are that the model names.
+    fn read(ext: &str, data: &[u8], dir: Option<&Path>, max: u64, cancel: &AtomicBool) -> Result<Mesh, Error> {
+        let near = Near::new(dir, cancel, max);
+        let plain = |tris: Vec<Tri>| {
+            let count = tris.len();
+            (tris, Vec::new(), count)
+        };
+        let ((tris, colours, count), up) = match ext {
             // printers and CAD programs, STL's home, have Z up; OBJ comes from modelling programs, where it is Y
-            "stl" => (parse::stl(data), Up::Z),
-            "obj" => (parse::obj(data), Up::Y),
+            "stl" => (plain(parse::stl(data, cancel)), Up::Z),
+            "obj" => (obj::read(data, &near, max).unwrap_or_else(|| Ok(plain(parse::obj(data, cancel))))?, Up::Y),
+            "3mf" => (three_mf::read(data, max, cancel)?, Up::Z),
+            // (nothing says it for these two: the scans everybody knows stand on their Y)
+            "ply" => (ply::read(data, &near, max)?, Up::Y),
+            "off" => (off::read(data, &near, max)?, Up::Y),
+            "amf" => (amf::read(data, &near, max)?, Up::Z),
+            "gltf" | "glb" => (gltf::read(data, &near, max)?, Up::Y),
+            "3ds" => (studio::read(data, &near, max)?, Up::Z),
+            "dae" => dae::read(data, &near, max)?,
+            "fbx" => fbx::read(data, &near, max)?,
+            "step" | "stp" => (step::read(data, &near, max)?, Up::Z),
             _ => return Err(Error::Empty),
         };
-        Mesh::new(tris, up).ok_or(Error::Empty)
+        going(cancel)?;
+        let mesh = Mesh::new(tris, up).ok_or(Error::Empty)?;
+        going(cancel)?;
+        Ok(Mesh { colours, count, ..mesh })
     }
 
     fn new(tris: Vec<Tri>, up: Up) -> Option<Mesh> {
@@ -167,13 +328,22 @@ impl Mesh {
             .reduce(|| 0.0, f32::max);
         let radius = far.sqrt();
         // a single point many times over, or numbers too big to square
-        (radius > 0.0 && radius.is_finite()).then_some(Mesh { tris, min, max, radius, up })
+        (radius > 0.0 && radius.is_finite()).then_some(Mesh { count: tris.len(), tris, colours: Vec::new(), min, max, radius, up })
     }
 
     /// The same model with far fewer triangles, to turn a scan of millions smoothly: all corners in one cell of a fine grid become one
     /// (a point of the surface itself), and triangles that shrink to nothing or fall together go. It stands in the same place and
     /// has the same size, so one camera fits both.
     pub fn coarse(&self) -> Mesh {
+        self.coarse_until(&AtomicBool::new(false)).unwrap_or_else(|| unreachable!("nobody stops it"))
+    }
+
+    /// The same, but given up once `stop` is set.
+    pub fn coarse_until(&self, stop: &AtomicBool) -> Option<Mesh> {
+        aside(|| self.coarse_here(stop))
+    }
+
+    fn coarse_here(&self, stop: &AtomicBool) -> Option<Mesh> {
         const CELLS: f32 = 224.0;
         let size = self.size();
         let step = size.iter().fold(0.0f32, |a, b| a.max(*b)) / CELLS;
@@ -182,18 +352,31 @@ impl Mesh {
             let [x, y, z]: [usize; 3] = std::array::from_fn(|k| (((p[k] - self.min[k]) / step) as usize).min(count[k] - 1));
             ((z * count[1] + y) * count[0] + x) as u32
         };
+        // (each run drops its own doubles first: of a scan of millions little is left to put in order)
+        const RUN: usize = 1 << 16;
         let mut left: Vec<([u32; 3], u32)> = self
             .tris
-            .par_iter()
+            .par_chunks(RUN)
             .enumerate()
-            .with_min_len(1 << 12)
-            .filter_map(|(i, t)| {
-                let mut c = [cell(&t[0]), cell(&t[1]), cell(&t[2])];
-                c.sort_unstable();
-                (c[0] != c[1] && c[1] != c[2]).then_some((c, i as u32))
+            .flat_map_iter(|(r, tris)| {
+                let tris = if going(stop).is_ok() { tris } else { &[] };
+                let mut left: Vec<([u32; 3], u32)> = tris
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| {
+                        let mut c = [cell(&t[0]), cell(&t[1]), cell(&t[2])];
+                        c.sort_unstable();
+                        (c[0] != c[1] && c[1] != c[2]).then_some((c, (r * RUN + i) as u32))
+                    })
+                    .collect();
+                left.sort_unstable();
+                left.dedup_by_key(|(c, _)| *c);
+                left
             })
             .collect();
+        going(stop).ok()?;
         left.par_sort_unstable();
+        going(stop).ok()?;
         left.dedup_by_key(|(c, _)| *c);
         // the first corner met in a cell stands for all of them, or the triangles would come apart
         // (0: none yet; most cells of a surface's box are empty and their memory is never touched)
@@ -212,10 +395,11 @@ impl Mesh {
                 })
             })
             .collect();
-        Mesh { tris, min: self.min, max: self.max, radius: self.radius, up: self.up }
+        let colours = if self.colours.is_empty() { Vec::new() } else { left.iter().map(|(_, i)| self.colours[*i as usize]).collect() };
+        Some(Mesh { tris, colours, count: self.count, min: self.min, max: self.max, radius: self.radius, up: self.up })
     }
 
-    /// Width, depth and height in the file's own units (it does not say which; for STL millimetres are usual).
+    /// Width, depth and height in the file's own units (STL and OBJ do not say which; millimetres are usual).
     pub fn size(&self) -> [f32; 3] {
         std::array::from_fn(|k| self.max[k] - self.min[k])
     }
@@ -273,13 +457,51 @@ mod tests {
         assert_eq!(load(&cube, MAX_FILE, &go).unwrap().tris.len(), 2);
         assert!(matches!(load(&cube, 100, &go), Err(Error::TooBig)));
         assert!(matches!(load(&cube, MAX_FILE, &AtomicBool::new(true)), Err(Error::Cancelled)));
-        let p = thumbnail(&cube, 64).unwrap();
-        assert_eq!((p.width, p.height, p.data.len()), (64, 64, 64 * 64 * 4));
         let object = file("main.obj", b"\x64\x86\x01\0\0\0\0\0");
-        assert!(matches!(load(&object, MAX_FILE, &go), Err(Error::Empty)) && thumbnail(&object, 64).is_none());
+        assert!(matches!(load(&object, MAX_FILE, &go), Err(Error::Empty)));
         // points without a face
         assert!(matches!(load(&file("points.obj", b"v 0 0 0\nv 1 1 1\n"), MAX_FILE, &go), Err(Error::Empty)));
         assert!(matches!(load(&dir.join("none.stl"), MAX_FILE, &go), Err(Error::Io(_))));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_glimpse_of_a_big_file_has_the_shape_of_the_whole() {
+        let sheet = sheet(900);
+        let mut data = vec![0u8; 80];
+        data.extend((sheet.tris.len() as u32).to_le_bytes());
+        for t in &sheet.tris {
+            data.extend([0; 12]);
+            t.iter().flatten().for_each(|v| data.extend(v.to_le_bytes()));
+            data.extend([0; 2]);
+        }
+        let go = AtomicBool::new(false);
+        let read = || {
+            Some(|at: u64, to: &mut [u8]| {
+                to.copy_from_slice(&data[at as usize..][..to.len()]);
+                Some(())
+            })
+        };
+        let (tris, count) = parse::stl_glimpse(data.len() as u64, read, &go).unwrap();
+        assert_eq!(count, sheet.tris.len());
+        let g = Mesh::new(tris, Up::Z).unwrap();
+        let cam = Camera::framed(&sheet, 200, 200);
+        let [a, b] = [&sheet, &g].map(|m| render(m, &cam, 200, 200, Quality::Fast));
+        let other = a.data.chunks_exact(4).zip(b.data.chunks_exact(4)).filter(|(a, b)| (a[3] > 0) != (b[3] > 0)).count();
+        let covered = a.data.chunks_exact(4).filter(|p| p[3] > 0).count();
+        assert!(other * 7 < covered, "{other} of {covered} pixels differ");
+        // one whose length does not fit is left to the whole reading
+        assert!(parse::stl_glimpse(data.len() as u64 - 1, read, &go).is_none());
+    }
+
+    #[test]
+    fn a_big_file_read_in_parts_is_the_same() {
+        let p = std::env::temp_dir().join(format!("rf-mesh-big-{}.obj", std::process::id()));
+        let line = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf -3 -2 -1\n";
+        let n = (33 << 20) / line.len();
+        std::fs::write(&p, line.repeat(n)).unwrap();
+        assert_eq!(load(&p, MAX_FILE, &AtomicBool::new(false)).unwrap().count, n);
+        assert!(matches!(load(&p, MAX_FILE, &AtomicBool::new(true)), Err(Error::Cancelled)));
+        let _ = std::fs::remove_file(&p);
     }
 }

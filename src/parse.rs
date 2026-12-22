@@ -1,9 +1,12 @@
 //! STL (binary, text) and OBJ to triangles. Files are read in pieces side by side; a damaged part costs its own triangles only.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use memchr::{memchr, memmem};
 use rayon::prelude::*;
 
 use crate::Tri;
+use crate::space::V;
 
 /// The size a text file is cut into for the threads.
 const PIECE: usize = 1 << 20;
@@ -59,7 +62,7 @@ fn trim(s: &[u8]) -> &[u8] {
 
 /// A number, and what follows it. Up to 18 digits are taken exactly and scaled once in f64, which is far below an f32's own step;
 /// anything else (more digits, a word such as `nan`) goes through the standard library.
-fn number(s: &[u8]) -> Option<(f32, &[u8])> {
+pub(crate) fn number(s: &[u8]) -> Option<(f32, &[u8])> {
     const TEN: [f64; 23] = [
         1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
     ];
@@ -127,19 +130,19 @@ fn number(s: &[u8]) -> Option<(f32, &[u8])> {
     Some((if negative { -scaled } else { scaled } as f32, rest))
 }
 
-fn point(s: &[u8]) -> Option<[f32; 3]> {
+pub(crate) fn point(s: &[u8]) -> Option<[f32; 3]> {
     let (x, s) = number(s)?;
     let (y, s) = number(s)?;
     let (z, _) = number(s)?;
     Some([x, y, z])
 }
 
-fn finite(t: &Tri) -> bool {
+pub(crate) fn finite(t: &Tri) -> bool {
     t.iter().flatten().all(|v| v.is_finite())
 }
 
 /// Cuts `data` into pieces of about [`PIECE`] bytes; `next` says where, at or after a place, a piece may begin.
-fn pieces(data: &[u8], next: impl Fn(&[u8], usize) -> Option<usize>) -> Vec<&[u8]> {
+pub(crate) fn pieces(data: &[u8], next: impl Fn(&[u8], usize) -> Option<usize>) -> Vec<&[u8]> {
     let mut out = Vec::with_capacity(data.len() / PIECE + 1);
     let mut from = 0;
     while data.len() - from > PIECE {
@@ -151,6 +154,18 @@ fn pieces(data: &[u8], next: impl Fn(&[u8], usize) -> Option<usize>) -> Vec<&[u8
     out
 }
 
+/// A long list of numbers, read in pieces side by side. `ends` says where one may be cut, `read` reads a piece.
+pub(crate) fn listed<T: Send>(text: &[u8], ends: impl Fn(u8) -> bool, read: impl Fn(&[u8]) -> Vec<T> + Sync, cancel: &AtomicBool) -> Vec<T> {
+    let cut = pieces(text, |d, at| d[at..].iter().position(|b| ends(*b)).map(|i| at + i + 1));
+    let mut parts: Vec<Vec<T>> = cut.into_par_iter().map(|p| if cancel.load(Ordering::Relaxed) { Vec::new() } else { read(p) }).collect();
+    if parts.len() == 1 {
+        return parts.pop().unwrap_or_default();
+    }
+    let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+    parts.iter_mut().for_each(|p| out.append(p));
+    out
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // STL
 // ---------------------------------------------------------------------------------------------------------------------
@@ -158,14 +173,16 @@ fn pieces(data: &[u8], next: impl Fn(&[u8], usize) -> Option<usize>) -> Vec<&[u8
 const STL_HEAD: usize = 84;
 const STL_RECORD: usize = 50;
 
-pub fn stl(data: &[u8]) -> Vec<Tri> {
+/// (`cancel`, here and for the others: once set, the pieces not begun yet are left out. The caller asks for it again and throws the
+/// rest away.)
+pub fn stl(data: &[u8], cancel: &AtomicBool) -> Vec<Tri> {
     let binary = data.get(STL_HEAD..).unwrap_or_default();
     let said = data.get(80..84).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
     // Many programs begin a binary file with the word "solid" too, so the length is asked first.
     let exact = !binary.is_empty() && said.checked_mul(STL_RECORD) == Some(binary.len());
     if !exact && trim(data).get(..5).is_some_and(|w| w.eq_ignore_ascii_case(b"solid")) {
-        let tris = stl_text(data);
-        if !tris.is_empty() {
+        let tris = stl_text(data, cancel);
+        if !tris.is_empty() || cancel.load(Ordering::Relaxed) {
             return tris;
         }
     }
@@ -173,24 +190,88 @@ pub fn stl(data: &[u8]) -> Vec<Tri> {
     // whole records there are.
     let there = binary.len() / STL_RECORD;
     let count = if said == 0 || said > there { there } else { said };
+    // (straight into its place: a gigabyte put together from parts is copied twice)
+    let mut tris = Vec::new();
     binary[..count * STL_RECORD]
         .par_chunks_exact(STL_RECORD)
         .with_min_len(1 << 13)
-        .map(|r| {
-            // (12 bytes of normal first: it is worked out from the corners instead, as many files leave it 0)
-            let at = |i: usize| f32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
-            std::array::from_fn(|c| std::array::from_fn(|k| at(12 + c * 12 + k * 4)))
-        })
-        .filter(finite)
-        .collect()
+        .map(|r| if cancel.load(Ordering::Relaxed) { [[0.0; 3]; 3] } else { stl_record(r) })
+        .collect_into_vec(&mut tris);
+    if !cancel.load(Ordering::Relaxed) && !tris.par_iter().with_min_len(1 << 13).all(finite) {
+        tris.retain(finite);
+    }
+    tris
 }
 
-fn stl_text(data: &[u8]) -> Vec<Tri> {
+/// The triangles of whole records of a binary file.
+fn stl_record(r: &[u8]) -> Tri {
+    // (12 bytes of normal first: it is worked out from the corners instead, as many files leave it 0)
+    let at = |i: usize| f32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
+    std::array::from_fn(|c| std::array::from_fn(|k| at(12 + c * 12 + k * 4)))
+}
+
+/// Squares lying where some thousand triangles from all over a big binary file are, each as large as its share of the surface: what is
+/// shown while the rest is read. `open` gives a thread its own way to read a place of the file (one that all share lets them wait for
+/// each other). `None` for a file that is not certainly a binary one.
+pub fn stl_glimpse<R: FnMut(u64, &mut [u8]) -> Option<()>>(len: u64, open: impl Fn() -> Option<R> + Sync, cancel: &AtomicBool) -> Option<(Vec<Tri>, usize)> {
+    const PLACES: u64 = 8 << 10;
+    // (neighbours lie in one spot: they only help to guess how large the surface is)
+    const EACH: usize = 4;
+    let mut head = [0; STL_HEAD];
+    open()?(0, &mut head)?;
+    let count = u32::from_le_bytes([head[80], head[81], head[82], head[83]]) as u64;
+    if count * STL_RECORD as u64 + STL_HEAD as u64 != len || count < 4 * PLACES {
+        return None;
+    }
+    let normal = |t: &Tri| cross(sub(t[1], t[0]), sub(t[2], t[0]));
+    let area = |t: &Tri| dot(normal(t), normal(t)).sqrt() / 2.0;
+    let some: Vec<(Tri, f32)> = (0..PLACES as u32)
+        .into_par_iter()
+        .with_min_len(256)
+        .map_init(&open, |read, i| {
+            // (not when the model is not wanted any more: a slow disk takes its time for each)
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let mut b = [0; EACH * STL_RECORD];
+            read.as_mut()?(STL_HEAD as u64 + i as u64 * (count - EACH as u64) / (PLACES - 1) * STL_RECORD as u64, &mut b)?;
+            let near = b.chunks_exact(STL_RECORD).map(stl_record).filter(finite);
+            let (mut best, mut all, mut n) = (None::<Tri>, 0.0, 0.0);
+            for t in near {
+                all += area(&t);
+                n += 1.0;
+                best = best.filter(|b| area(b) >= area(&t)).or(Some(t));
+            }
+            best.map(|t| (t, all / n))
+        })
+        .flatten()
+        .collect();
+    let mean = some.iter().map(|(_, a)| *a as f64).sum::<f64>() / some.len().max(1) as f64;
+    // half a side; twice the share across, so that few gaps are left between places that are not evenly apart
+    let side = (mean * count as f64 / some.len().max(1) as f64).sqrt() as f32;
+    let squares = some.iter().filter_map(|(t, _)| {
+        let n = normal(t);
+        let len = dot(n, n).sqrt();
+        let along = sub(t[1], t[0]);
+        let long = dot(along, along).sqrt();
+        if !(len > 0.0 && long > 0.0) {
+            return None;
+        }
+        let u = along.map(|v| v / long * side);
+        let v = cross(n.map(|v| v / len), u);
+        let mid: V = std::array::from_fn(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0);
+        let c = |a: f32, b: f32| -> V { std::array::from_fn(|k| mid[k] + a * u[k] + b * v[k]) };
+        Some([[c(-1.0, -1.0), c(1.0, -1.0), c(1.0, 1.0)], [c(-1.0, -1.0), c(1.0, 1.0), c(-1.0, 1.0)]])
+    });
+    Some((squares.flatten().filter(finite).collect(), count as usize))
+}
+
+fn stl_text(data: &[u8], cancel: &AtomicBool) -> Vec<Tri> {
     let word: &[u8] = if memmem::find(&data[..data.len().min(4096)], b"FACET").is_some() { b"ENDFACET" } else { b"endfacet" };
     let end = memmem::Finder::new(word);
     let parts = pieces(data, |d, at| end.find(&d[at..]).map(|i| at + i + word.len()));
-    let read: Vec<Vec<Tri>> = parts.into_par_iter().map(stl_text_piece).collect();
-    joined(read)
+    let read: Vec<Vec<Tri>> = parts.into_par_iter().map(|p| if cancel.load(Ordering::Relaxed) { Vec::new() } else { stl_text_piece(p) }).collect();
+    joined(read, cancel)
 }
 
 fn stl_text_piece(piece: &[u8]) -> Vec<Tri> {
@@ -218,7 +299,7 @@ fn stl_text_piece(piece: &[u8]) -> Vec<Tri> {
     out
 }
 
-fn lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = data;
     std::iter::from_fn(move || {
         if rest.is_empty() {
@@ -233,14 +314,21 @@ fn lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-fn joined(parts: Vec<Vec<Tri>>) -> Vec<Tri> {
+fn joined(parts: Vec<Vec<Tri>>, cancel: &AtomicBool) -> Vec<Tri> {
     if parts.len() == 1 {
         return parts.into_iter().next().unwrap_or_default();
     }
-    let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
-    for p in parts {
-        out.extend_from_slice(&p);
-    }
+    let mut out = vec![[[0.0; 3]; 3]; parts.iter().map(Vec::len).sum()];
+    let mut rest = out.as_mut_slice();
+    let places: Vec<(&mut [Tri], Vec<Tri>)> = parts
+        .into_iter()
+        .map(|p| {
+            let (this, more) = std::mem::take(&mut rest).split_at_mut(p.len());
+            rest = more;
+            (this, p)
+        })
+        .collect();
+    places.into_par_iter().filter(|_| !cancel.load(Ordering::Relaxed)).for_each(|(to, from)| to.copy_from_slice(&from));
     out
 }
 
@@ -250,10 +338,19 @@ fn joined(parts: Vec<Vec<Tri>>) -> Vec<Tri> {
 
 /// A corner's place in the list of all points. A negative number in the file counts back from the points read so far; a piece
 /// knows only its own, so such a corner is kept relative to the piece's first point until all pieces are counted.
+///
+/// (Both in one number, the lowest bit says which: there are three to a triangle, and they are most of what reading a big file takes.)
 #[derive(Clone, Copy)]
-enum Corner {
-    Whole(i64),
-    InPiece(i64),
+struct Corner(i64);
+
+impl Corner {
+    fn new(i: i64, in_piece: bool) -> Corner {
+        Corner(i << 1 | in_piece as i64)
+    }
+
+    fn at(self, first: i64) -> i64 {
+        (self.0 >> 1) + if self.0 & 1 == 1 { first } else { 0 }
+    }
 }
 
 #[derive(Default)]
@@ -264,27 +361,22 @@ struct ObjPiece {
     faces: Vec<u32>,
 }
 
-pub fn obj(data: &[u8]) -> Vec<Tri> {
-    let parts = pieces(data, |d, mut at| {
-        // the next line that does not go on from the one before (a `\` at the end)
-        loop {
-            at += memchr(b'\n', &d[at..])? + 1;
-            if !goes_on(&d[..at - 1]) {
-                return Some(at);
-            }
-        }
-    });
-    let parts: Vec<ObjPiece> = parts.into_par_iter().map(obj_piece).collect();
+pub fn obj(data: &[u8], cancel: &AtomicBool) -> Vec<Tri> {
+    let parts: Vec<ObjPiece> = obj_pieces(data).into_par_iter().map(|p| if cancel.load(Ordering::Relaxed) { ObjPiece::default() } else { obj_piece(p) }).collect();
     let mut first = Vec::with_capacity(parts.len());
     let mut points = Vec::with_capacity(parts.iter().map(|p| p.points.len()).sum());
-    for p in &parts {
+    for p in parts.iter().take_while(|_| !cancel.load(Ordering::Relaxed)) {
         first.push(points.len() as i64);
         points.extend_from_slice(&p.points);
     }
+    // (each piece goes as soon as its triangles are made: together they take more than the model)
     let read: Vec<Vec<Tri>> = parts
-        .par_iter()
+        .into_par_iter()
         .zip(first)
         .map(|(piece, first)| {
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
             let mut out = Vec::with_capacity(piece.corners.len().saturating_sub(2 * piece.faces.len()));
             let mut face = Vec::with_capacity(8);
             let mut corners = piece.corners.as_slice();
@@ -293,11 +385,7 @@ pub fn obj(data: &[u8]) -> Vec<Tri> {
                 corners = rest;
                 face.clear();
                 face.extend(these.iter().filter_map(|c| {
-                    let i = match *c {
-                        Corner::Whole(i) => i,
-                        Corner::InPiece(i) => first + i,
-                    };
-                    points.get(usize::try_from(i).ok()?).copied()
+                    points.get(usize::try_from(c.at(first)).ok()?).copied()
                 }));
                 // (a face that names a point that is not there is left out whole)
                 if face.len() == n as usize {
@@ -307,18 +395,32 @@ pub fn obj(data: &[u8]) -> Vec<Tri> {
             out
         })
         .collect();
-    joined(read)
+    joined(read, cancel)
+}
+
+pub(crate) fn obj_pieces(data: &[u8]) -> Vec<&[u8]> {
+    pieces(data, |d, mut at| {
+        // the next line that does not go on from the one before (a `\` at the end)
+        loop {
+            at += memchr(b'\n', &d[at..])? + 1;
+            if !goes_on(&d[..at - 1]) {
+                return Some(at);
+            }
+        }
+    })
 }
 
 fn goes_on(line: &[u8]) -> bool {
     line.strip_suffix(b"\r").unwrap_or(line).last() == Some(&b'\\')
 }
 
-fn obj_piece(piece: &[u8]) -> ObjPiece {
-    let mut out = ObjPiece::default();
+/// The lines of an OBJ, each with those that continue it.
+pub(crate) fn obj_lines(piece: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = piece;
-    while !rest.is_empty() {
-        // one line, with those that continue it
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
         let mut end = 0;
         loop {
             match memchr(b'\n', &rest[end..]) {
@@ -335,6 +437,13 @@ fn obj_piece(piece: &[u8]) -> ObjPiece {
         }
         let line = rest[..end].trim_ascii_start();
         rest = rest.get(end + 1..).unwrap_or_default();
+        Some(line)
+    })
+}
+
+fn obj_piece(piece: &[u8]) -> ObjPiece {
+    let mut out = ObjPiece::default();
+    for line in obj_lines(piece) {
         match line {
             // (a point that cannot be read still counts, or every face after it would name the wrong ones)
             [b'v', b' ' | b'\t', at @ ..] => out.points.push(point(at).unwrap_or([f32::NAN; 3])),
@@ -366,7 +475,7 @@ fn obj_face(line: &[u8], out: &mut ObjPiece) {
             out.corners.truncate(from);
             return;
         }
-        out.corners.push(if minus { Corner::InPiece(out.points.len() as i64 - n) } else { Corner::Whole(n - 1) });
+        out.corners.push(if minus { Corner::new(out.points.len() as i64 - n, true) } else { Corner::new(n - 1, false) });
     }
     let n = out.corners.len() - from;
     if n < 3 {
@@ -375,8 +484,6 @@ fn obj_face(line: &[u8], out: &mut ObjPiece) {
         out.faces.push(n as u32);
     }
 }
-
-type V = [f32; 3];
 
 fn sub(a: V, b: V) -> V {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
@@ -392,14 +499,9 @@ fn dot(a: V, b: V) -> f32 {
 
 /// A face with any number of corners as triangles. A face that bends inwards (an L, a letter) is cut ear by ear: a plain fan would
 /// draw across its notch.
-fn triangles(face: &[V], out: &mut Vec<Tri>) {
-    let mut push = |t: Tri| {
-        if finite(&t) {
-            out.push(t);
-        }
-    };
-    if let [a, b, c] = *face {
-        push([a, b, c]);
+pub(crate) fn triangulate(face: &[V], mut push: impl FnMut([usize; 3])) {
+    if face.len() == 3 {
+        push([0, 1, 2]);
         return;
     }
     // the face's own direction (Newell), whichever corners bend
@@ -414,7 +516,7 @@ fn triangles(face: &[V], out: &mut Vec<Tri>) {
     // (cutting ears is quadratic: a face of thousands of corners is drawn as a fan)
     if n > 512 || (0..n).all(|i| turn(face[i], face[(i + 1) % n], face[(i + 2) % n]) >= 0.0) {
         for i in 1..n - 1 {
-            push([o, face[i], face[i + 1]]);
+            push([0, i, i + 1]);
         }
         return;
     }
@@ -432,15 +534,32 @@ fn triangles(face: &[V], out: &mut Vec<Tri>) {
         });
         // (no ear: a face that crosses itself; any corner goes)
         let i = ear.unwrap_or(1);
-        push([face[left[(i + m - 1) % m]], face[left[i]], face[left[(i + 1) % m]]]);
+        push([left[(i + m - 1) % m], left[i], left[(i + 1) % m]]);
         left.remove(i);
     }
-    push([face[left[0]], face[left[1]], face[left[2]]]);
+    push([left[0], left[1], left[2]]);
+}
+
+fn triangles(face: &[V], out: &mut Vec<Tri>) {
+    triangulate(face, |i| {
+        let t = i.map(|i| face[i]);
+        if finite(&t) {
+            out.push(t);
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stl(data: &[u8]) -> Vec<Tri> {
+        super::stl(data, &AtomicBool::new(false))
+    }
+
+    fn obj(data: &[u8]) -> Vec<Tri> {
+        super::obj(data, &AtomicBool::new(false))
+    }
 
     const T: Tri = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.5, -3.0]];
 

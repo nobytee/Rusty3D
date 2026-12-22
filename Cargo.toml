@@ -1,6 +1,6 @@
 [package]
 name = "rf-mesh"
-description = "3D models for the preview: reads STL and OBJ files and draws them on the CPU"
+description = "3D models for the preview: reads STL, OBJ, 3MF, PLY, OFF, AMF, glTF, DAE, 3DS and FBX files and draws them on the CPU"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,3 +9,13 @@ publish.workspace = true
 [dependencies]
 rayon.workspace = true
 memchr = "2"
+# 3MF (and some AMF): a zip
+zip.workspace = true
+# the numbers in an FBX are packed
+flate2.workspace = true
+# the pictures on the models
+image = { workspace = true, features = ["png", "jpeg", "bmp", "tga", "webp"] }
+# glTF
+serde_json.workspace = true
+# DAE
+roxmltree = "0.20"
