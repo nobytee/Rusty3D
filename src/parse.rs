@@ -60,12 +60,40 @@ fn trim(s: &[u8]) -> &[u8] {
 // Text
 // ---------------------------------------------------------------------------------------------------------------------
 
+const TEN: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+/// A plain number up to the quote behind it, and what follows that: what [`number`] gives for it, sooner. `None`: ask that one.
+#[inline(always)]
+pub(crate) fn quoted(s: &[u8]) -> Option<(f32, &[u8])> {
+    let negative = s.first() == Some(&b'-');
+    let s = &s[negative as usize..];
+    let digits = |from: usize, mut v: u64| {
+        let mut i = from;
+        while let Some(d) = s.get(i).map(|b| b.wrapping_sub(b'0')).filter(|d| *d < 10) {
+            (v, i) = (v.wrapping_mul(10).wrapping_add(d as u64), i + 1);
+        }
+        (v, i)
+    };
+    let (mut v, mut i) = digits(0, 0);
+    let (mut all, mut behind) = (i, 0);
+    if s.get(i) == Some(&b'.') {
+        let from = i + 1;
+        (v, i) = digits(from, v);
+        behind = i - from;
+        all += behind;
+    }
+    if all == 0 || all > 18 || s.get(i) != Some(&b'"') {
+        return None;
+    }
+    let v = v as f64 / TEN[behind];
+    Some((if negative { -v } else { v } as f32, &s[i + 1..]))
+}
+
 /// A number, and what follows it. Up to 18 digits are taken exactly and scaled once in f64, which is far below an f32's own step;
 /// anything else (more digits, a word such as `nan`) goes through the standard library.
 pub(crate) fn number(s: &[u8]) -> Option<(f32, &[u8])> {
-    const TEN: [f64; 23] = [
-        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
-    ];
     let start = s.iter().position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\\' | b'\n'))?;
     let s = &s[start..];
     let end = s.iter().position(|b| b.is_ascii_whitespace() || *b == b'\\').unwrap_or(s.len());
@@ -594,8 +622,12 @@ mod tests {
             let want: f32 = s.parse().unwrap();
             assert_eq!(number(s.as_bytes()).map(|n| n.0.to_bits()), Some(want.to_bits()), "{s}");
         }
+        for s in ["0", "-0.0", "1", "-1.5", "123456.789", "-.5", "5.", "0.30000001192092896", "-98.7654321098765432"] {
+            assert_eq!(quoted(format!("{s}\" y").as_bytes()).map(|n| (n.0.to_bits(), n.1)), number(s.as_bytes()).map(|n| (n.0.to_bits(), &b" y"[..])), "{s}");
+        }
         for s in ["", "-", "abc", "1.2.3", "1e", "12x"] {
             assert!(number(s.as_bytes()).is_none(), "{s}");
+            assert!(quoted(format!("{s}\"").as_bytes()).is_none(), "{s}");
         }
     }
 

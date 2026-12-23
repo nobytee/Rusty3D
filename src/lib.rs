@@ -17,6 +17,7 @@ mod fbx;
 mod filament;
 mod gcode;
 mod gltf;
+mod inflate;
 mod near;
 mod obj;
 mod off;
@@ -133,6 +134,14 @@ pub fn calm_threads(how: fn()) {
 fn threads(n: usize, name: &'static str) -> Option<rayon::ThreadPool> {
     let calm = |_| CALM.get().copied().unwrap_or(|| ())();
     rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(move |i| format!("rf-{name}-{i}")).start_handler(calm).build().ok()
+}
+
+/// Gives much memory back while the work goes on: that takes milliseconds which nobody has to wait for.
+pub(crate) fn let_go<T: Send + 'static>(what: T) {
+    // (where there is only this thread, nobody would ever do it)
+    if rayon::current_num_threads() > 1 {
+        rayon::spawn(move || drop(what));
+    }
 }
 
 /// Does the work on threads of our own. WHY not on those everybody shares: a large model keeps all of them busy for a second, and with

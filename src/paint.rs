@@ -161,6 +161,11 @@ impl Run {
         self.tris.len() + self.pictured.len()
     }
 
+    pub fn reserve(&mut self, n: usize) {
+        self.tris.reserve(n);
+        self.colours.reserve(n);
+    }
+
     pub fn push(&mut self, t: Tri, colour: u32) {
         self.tris.push(t);
         self.colours.push(colour);
