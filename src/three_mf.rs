@@ -12,12 +12,13 @@ use std::io::{Cursor, Read, Seek};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use memchr::{memchr, memmem};
+use memchr::{memchr, memchr2, memmem};
+use rayon::prelude::*;
 use zip::ZipArchive;
 
 use crate::near::Near;
-use crate::paint::{FINE, Found, Picture, Pictured, Tile, decode, graded, lay, mixed};
-use crate::parse::{finite, number};
+use crate::paint::{FINE, Found, Picture, Pictured, Room, Run, Tile, decode, lay, mixed, settle};
+use crate::parse::{finite, joined, number, pieces};
 use crate::space::{HERE, Place, both, put};
 use crate::{Error, PLAIN, Tri};
 
@@ -38,7 +39,7 @@ pub fn is_3mf_head(head: &[u8]) -> bool {
 pub fn read(data: &[u8], near: &Near, max: u64) -> Result<Found, Error> {
     let cancel = near.cancel;
     let zip = ZipArchive::new(Cursor::new(data)).map_err(broken)?;
-    let mut pack = Pack { zip, left: max, cancel };
+    let mut pack = Pack { zip, left: max, cancel, soon: Vec::new(), ready: HashMap::new() };
     let root = match pack.read("_rels/.rels")?.as_deref().and_then(|r| related(r, b"/3dmodel")) {
         Some(p) => p,
         None => "3D/3dmodel.model".into(),
@@ -69,7 +70,7 @@ pub fn read(data: &[u8], near: &Near, max: u64) -> Result<Found, Error> {
     }
     b.name_filaments(near);
     // (a model without any colour is drawn as an STL is)
-    if b.colours.iter().all(|c| *c == PLAIN) {
+    if b.colours.par_iter().with_min_len(1 << 14).all(|c| *c == PLAIN) {
         b.colours = Vec::new();
     }
     Ok((b.tris, b.colours, b.count))
@@ -102,6 +103,10 @@ struct Pack<'a> {
     /// How many bytes may still be unpacked.
     left: u64,
     cancel: &'a AtomicBool,
+    /// The parts that will be asked for, in this order.
+    soon: Vec<String>,
+    /// Those of them that are unpacked already.
+    ready: HashMap<usize, Vec<u8>>,
 }
 
 impl Pack<'_> {
@@ -109,28 +114,75 @@ impl Pack<'_> {
         if self.cancel.load(Ordering::Relaxed) { Err(Error::Cancelled) } else { Ok(()) }
     }
 
+    /// (the names of parts do not tell upper from lower case)
+    fn index(&self, name: &str) -> Option<usize> {
+        let name = name.trim_start_matches('/');
+        self.zip.index_for_name(name).or_else(|| (0..self.zip.len()).find(|&i| self.zip.name_for_index(i).is_some_and(|n| n.is_ok_and(|n| n.eq_ignore_ascii_case(name)))))
+    }
+
     /// A part of the package; `None` when there is none of this name.
     fn read(&mut self, name: &str) -> Result<Option<Vec<u8>>, Error> {
-        let name = name.trim_start_matches('/');
-        // (the names of parts do not tell upper from lower case)
-        let at = self.zip.index_for_name(name).or_else(|| (0..self.zip.len()).find(|&i| self.zip.name_for_index(i).is_some_and(|n| n.is_ok_and(|n| n.eq_ignore_ascii_case(name)))));
-        let Some(at) = at else { return Ok(None) };
-        let cancel = self.cancel;
-        let mut file = self.zip.by_index(at).map_err(broken)?;
-        let mut out = Vec::new();
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(Error::Cancelled);
+        let Some(at) = self.index(name) else { return Ok(None) };
+        self.unpack_ahead(name);
+        if let Some(out) = self.ready.remove(&at) {
+            self.go_on()?;
+            self.left = self.left.checked_sub(out.len() as u64).ok_or(Error::TooBig)?;
+            return Ok(Some(out));
+        }
+        let out = unpacked(&mut self.zip, at, self.left, self.cancel)?;
+        self.left -= out.len() as u64;
+        Ok(Some(out))
+    }
+
+    /// Unpacks the part and those asked for after it side by side: one part can only be unpacked from its beginning on, by one thread,
+    /// but Bambu Studio and OrcaSlicer give each object a part of its own.
+    fn unpack_ahead(&mut self, name: &str) {
+        // (no more at a time than this, or all of them would lie in memory unpacked)
+        const MOST: u64 = 256 << 20;
+        const PARTS: usize = 64;
+        let Some(from) = self.soon.iter().position(|n| n == name) else { return };
+        let (mut these, mut all, mut n) = (Vec::new(), 0u64, 0);
+        for name in &self.soon[from..self.soon.len().min(from + PARTS)] {
+            if let Some(i) = self.index(name) {
+                let size = self.zip.by_index_raw(i).map_or(0, |f| f.size());
+                all = all.saturating_add(size);
+                if all > MOST.min(self.left) {
+                    break;
+                }
+                these.push((i, size));
             }
-            // (what the zip says of a part's size is not believed: the bytes are counted as they come)
-            let n = (&mut file).take((1 << 20).min(self.left.saturating_add(1))).read_to_end(&mut out)? as u64;
-            if n > self.left {
-                return Err(Error::TooBig);
-            }
-            self.left -= n;
-            if n == 0 {
-                return Ok(Some(out));
-            }
+            n += 1;
+        }
+        // (the part itself is never asked for again, whatever becomes of it here)
+        self.soon.drain(..from + n.max(1));
+        if these.len() < 2 {
+            return;
+        }
+        let (zip, cancel) = (&self.zip, self.cancel);
+        // (one that cannot be read, or is larger than the zip says, is left to `read`, which says what is wrong with it)
+        self.ready = these.into_par_iter().with_max_len(1).filter_map(|(i, size)| Some((i, unpacked(&mut zip.clone(), i, size, cancel).ok()?))).collect();
+    }
+}
+
+/// A part of a zip, of at most `most` bytes.
+fn unpacked(zip: &mut ZipArchive<Cursor<&[u8]>>, at: usize, most: u64, cancel: &AtomicBool) -> Result<Vec<u8>, Error> {
+    let mut file = zip.by_index(at).map_err(broken)?;
+    let mut out = Vec::new();
+    // (what the zip says of a part's size is not believed, or a small file could ask for all the memory: one byte never unpacks to more
+    // than about a thousand, and the bytes are counted as they come)
+    let said = file.size().min(file.compressed_size().saturating_mul(1032)).min(most).min(1 << 30);
+    let _ = out.try_reserve_exact(said as usize + 1);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let left = most - out.len() as u64;
+        let n = (&mut file).take((1 << 20).min(left.saturating_add(1))).read_to_end(&mut out)? as u64;
+        if n > left {
+            return Err(Error::TooBig);
+        }
+        if n == 0 {
+            return Ok(out);
         }
     }
 }
@@ -183,38 +235,53 @@ fn local(name: &[u8]) -> &[u8] {
 
 pub(crate) fn tags(data: &[u8]) -> impl Iterator<Item = Tag<'_>> {
     let mut rest = data;
-    std::iter::from_fn(move || {
-        loop {
-            rest = &rest[memchr(b'<', rest)? + 1..];
-            let skip = match rest {
-                [b'!', b'-', b'-', ..] => Some(b"-->".as_slice()),
-                [b'!', b'[', ..] => Some(b"]]>".as_slice()),
-                [b'!' | b'?', ..] => Some(b">".as_slice()),
-                _ => None,
-            };
-            if let Some(end) = skip {
-                rest = &rest[memmem::find(rest, end)? + end.len()..];
-                continue;
-            }
-            // (a `>` inside quotes does not end the tag)
-            let mut quote = 0;
-            let end = rest.iter().position(|&b| {
-                match b {
-                    b'"' | b'\'' if quote == 0 => quote = b,
-                    _ if b == quote => quote = 0,
-                    b'>' => return quote == 0,
-                    _ => {}
-                }
-                false
-            })?;
-            let (tag, after) = (&rest[..end], &rest[end + 1..]);
-            rest = after;
-            let (closes, tag) = tag.strip_prefix(b"/").map_or((false, tag), |t| (true, t));
-            let (empty, tag) = tag.strip_suffix(b"/").map_or((false, tag), |t| (true, t));
-            let (name, attrs) = tag.split_at(tag.iter().position(u8::is_ascii_whitespace).unwrap_or(tag.len()));
-            return Some(Tag { name: local(name), attrs, after, closes, empty });
+    std::iter::from_fn(move || next_tag(&mut rest))
+}
+
+/// The next tag; `rest` is what is behind it then.
+fn next_tag<'a>(rest: &mut &'a [u8]) -> Option<Tag<'a>> {
+    loop {
+        *rest = &rest[memchr(b'<', rest)? + 1..];
+        let skip = match rest {
+            [b'!', b'-', b'-', ..] => Some(b"-->".as_slice()),
+            [b'!', b'[', ..] => Some(b"]]>".as_slice()),
+            [b'!' | b'?', ..] => Some(b">".as_slice()),
+            _ => None,
+        };
+        if let Some(end) = skip {
+            *rest = &rest[memmem::find(rest, end)? + end.len()..];
+            continue;
         }
-    })
+        // (a `>` inside quotes does not end the tag)
+        let mut quote = 0;
+        let end = rest.iter().position(|&b| {
+            match b {
+                b'"' | b'\'' if quote == 0 => quote = b,
+                _ if b == quote => quote = 0,
+                b'>' => return quote == 0,
+                _ => {}
+            }
+            false
+        })?;
+        let (tag, after) = (&rest[..end], &rest[end + 1..]);
+        *rest = after;
+        let (closes, tag) = tag.strip_prefix(b"/").map_or((false, tag), |t| (true, t));
+        let (empty, tag) = tag.strip_suffix(b"/").map_or((false, tag), |t| (true, t));
+        let (name, attrs) = tag.split_at(tag.iter().position(u8::is_ascii_whitespace).unwrap_or(tag.len()));
+        return Some(Tag { name: local(name), attrs, after, closes, empty });
+    }
+}
+
+/// What stands between `<name>`, which was just read, and `</name>`, cut for the threads where a tag begins; and what comes from
+/// `</name>` on. `None` when a cut could fall into something that is no tag: there the tags are read one after the other.
+fn inside<'a>(rest: &'a [u8], name: &[u8]) -> Option<(Vec<&'a [u8]>, &'a [u8])> {
+    let end = memchr::memrchr(b'<', &rest[..memmem::find(rest, name)?])?;
+    let (list, after) = rest.split_at(end);
+    // (a comment, or one of the other things that begin with `<!` and `<?`)
+    if after.get(1) != Some(&b'/') || memchr2(b'!', b'?', list).is_some() {
+        return None;
+    }
+    Some((pieces(list, |d, at| memchr(b'<', &d[at..]).map(|i| at + i)), after))
 }
 
 impl<'a> Tag<'a> {
@@ -439,13 +506,15 @@ impl Build<'_> {
     /// Gives what is printed with a filament that filament's colour: the slicer's, or, if the file has none, that of the material with
     /// this number, or the one it has for every such file (`crate::filament`; these are noted in `near`, so that the user can change them).
     fn name_filaments(&mut self, near: &Near) {
-        let mut used: Vec<u32> = Vec::new();
-        for c in self.colours.iter().filter(|c| is_filament(**c)) {
-            let n = *c & !FILAMENT;
+        const RUN: usize = 1 << 14;
+        let add = |mut used: Vec<u32>, n: u32| {
             if !used.contains(&n) {
                 used.push(n);
             }
-        }
+            used
+        };
+        let of_run = |run: &[u32]| run.iter().filter(|c| is_filament(**c)).map(|c| *c & !FILAMENT).fold(Vec::new(), add);
+        let mut used = self.colours.par_chunks(RUN).map(of_run).reduce(Vec::new, |a, b| b.into_iter().fold(a, add));
         used.sort_unstable();
         // (a model of one filament nobody named is one without colours)
         let bare = !self.painted && used.len() < 2;
@@ -460,9 +529,16 @@ impl Build<'_> {
             };
             colours.insert(n, colour);
         }
-        for c in self.colours.iter_mut().filter(|c| is_filament(**c)) {
-            *c = colours[&(*c & !FILAMENT)];
-        }
+        self.colours.par_chunks_mut(RUN).for_each(|run| {
+            // (neighbours mostly have the same one)
+            let mut last = (PLAIN, PLAIN);
+            for c in run.iter_mut().filter(|c| is_filament(**c)) {
+                if last.0 != *c {
+                    last = (*c, colours[&(*c & !FILAMENT)]);
+                }
+                *c = last.1;
+            }
+        });
     }
 }
 
@@ -568,6 +644,86 @@ fn painted(tree: &[u8], t: Tri, colour: u32, out: &mut Vec<(Tri, u32)>) -> Optio
     Some(())
 }
 
+fn vertex(t: &Tag) -> [f32; 3] {
+    let mut p = [f32::NAN; 3];
+    for (k, v) in t.attrs() {
+        if let [axis @ b'x'..=b'z'] = k {
+            p[(axis - b'x') as usize] = number(v).map_or(f32::NAN, |n| n.0);
+        }
+    }
+    p
+}
+
+/// What a triangle's tag is understood by.
+#[derive(Clone, Copy)]
+struct Around<'a> {
+    points: &'a [[f32; 3]],
+    groups: &'a HashMap<u32, Group>,
+    pictures: &'a HashMap<u32, Picture>,
+    /// The object's own list of properties, and which of them.
+    property: (Option<u32>, Option<u32>),
+    /// The object's parts as runs of triangles, first and last.
+    parts: &'a [(u32, u32, Part)],
+}
+
+impl Around<'_> {
+    /// Reads the object's `nth` triangle. (`pieces`: room to work in)
+    fn triangle(&self, t: &Tag, nth: u32, pieces: &mut Vec<(Tri, u32)>, out: &mut Run) {
+        let (mut v, mut p) = ([None; 3], [None; 3]);
+        let (mut pid, mut tree) = (None, b"".as_slice());
+        for (k, value) in t.attrs() {
+            match k {
+                [b'v', n @ b'1'..=b'3'] => v[(n - b'1') as usize] = int(value),
+                [b'p', n @ b'1'..=b'3'] => p[(n - b'1') as usize] = int(value),
+                b"pid" => pid = int(value),
+                b"paint_color" | b"mmu_segmentation" => tree = value,
+                _ => {}
+            }
+        }
+        let mut plain = PLAIN;
+        if let Some((_, _, part)) = self.parts.iter().find(|(first, last, _)| (*first..=*last).contains(&nth)) {
+            if !part.solid {
+                return;
+            }
+            if part.filament > 0 {
+                plain = FILAMENT | part.filament & 0xffff;
+            }
+        }
+        let corner = |i: Option<u32>| self.points.get(i? as usize).copied();
+        let (Some(a), Some(b), Some(c)) = (corner(v[0]), corner(v[1]), corner(v[2])) else { return };
+        let tri = [a, b, c];
+        if !finite(&tri) {
+            return;
+        }
+        out.count += 1;
+        let first = p[0].or(self.property.1);
+        let looks = pid.or(self.property.0).and_then(|id| self.groups.get(&id)).and_then(|g| {
+            let at = |i: Option<u32>| g.looks.get(i.or(first)? as usize).copied();
+            Some((g.picture, [at(p[0])?, at(p[1])?, at(p[2])?]))
+        });
+        if let Some((_, l)) = looks
+            && l[0].colour != PLAIN
+        {
+            plain = l[0].colour;
+        }
+        if !tree.is_empty() {
+            pieces.clear();
+            if painted(tree, tri, plain, pieces).is_none() {
+                pieces.clear();
+                pieces.push((tri, plain));
+            }
+            pieces.iter().for_each(|(t, c)| out.push(*t, *c));
+        } else if let Some((Some(picture), l)) = looks
+            && let Some(picture) = self.pictures.get(&picture)
+            && let (Some(a), Some(b), Some(c)) = (l[0].uv, l[1].uv, l[2].uv)
+        {
+            out.pictured.push(Pictured { tri, uv: [a, b, c], picture: picture.clone(), under: Some(plain), tint: PLAIN });
+        } else {
+            out.graded(tri, looks.map_or([plain; 3], |(_, l)| l.map(|l| if l.colour == PLAIN { plain } else { l.colour })));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The whole
 // ---------------------------------------------------------------------------------------------------------------------
@@ -594,6 +750,16 @@ impl Build<'_> {
     fn all(&mut self) -> Result<(), Error> {
         let root = self.root.clone();
         let model = self.model(&root)?;
+        let (mut soon, mut known) = (Vec::new(), HashSet::new());
+        for i in &model.items {
+            let parts = model.objects.get(&i.object).filter(|_| i.path.is_none()).map_or(&[][..], |o| &o.components);
+            for path in std::iter::once(i).chain(parts).filter_map(|p| p.path.as_ref()).filter(|p| **p != root) {
+                if known.insert(path) {
+                    soon.push(path.clone());
+                }
+            }
+        }
+        self.pack.soon = soon;
         for i in &model.items {
             self.add(i, &root, &HERE, None, 0)?;
         }
@@ -648,14 +814,18 @@ impl Build<'_> {
             return Err(Error::TooBig);
         }
         self.count += object.count;
-        for (t, c) in object.tris.iter().zip(&object.colours) {
-            let t = t.map(|p| put(&at, p));
-            if finite(&t) {
-                self.tris.push(t);
-                // (which colour a filament has: see `name_filaments`)
-                self.colours.push(if *c == PLAIN { FILAMENT | filament & 0xffff } else { *c });
-                self.painted |= is_filament(*c);
-            }
+        const RUN: usize = 1 << 14;
+        let had = self.tris.len();
+        self.tris.par_extend(object.tris.par_iter().with_min_len(RUN).map(|t| t.map(|p| put(&at, p))));
+        // (which colour a filament has: see `name_filaments`)
+        self.colours.par_extend(object.colours.par_iter().with_min_len(RUN).map(|c| if *c == PLAIN { FILAMENT | filament & 0xffff } else { *c }));
+        self.painted = self.painted || object.colours.par_iter().with_min_len(RUN).any(|c| is_filament(*c));
+        if !self.tris[had..].par_iter().with_min_len(RUN).all(finite) {
+            let good: Vec<(Tri, u32)> = self.tris[had..].iter().copied().zip(self.colours[had..].iter().copied()).filter(|(t, _)| finite(t)).collect();
+            self.tris.truncate(had);
+            self.colours.truncate(had);
+            self.tris.extend(good.iter().map(|g| g.0));
+            self.colours.extend(good.iter().map(|g| g.1));
         }
         if depth < MAX_DEPTH {
             for c in &object.components {
@@ -684,21 +854,27 @@ impl Build<'_> {
 
         let mut object: Option<(u32, Object)> = None;
         let mut property: (Option<u32>, Option<u32>) = (None, None);
-        let mut runs: Vec<(u32, u32, Part)> = Vec::new();
+        let mut parts: Vec<(u32, u32, Part)> = Vec::new();
         let mut points: Vec<[f32; 3]> = Vec::new();
         let mut count = 0u32;
-        let mut pieces: Vec<(Tri, u32)> = Vec::new();
+        // the triangles that are read one after the other
+        let mut single = (Run::default(), Vec::new());
         // triangles with a picture on them wait for the end of their object: how finely they are cut depends on how many there are
         let mut pictured: Vec<Pictured> = Vec::new();
 
-        for (i, t) in tags(data).enumerate() {
+        let cancel = self.pack.cancel;
+        let mut rest = data;
+        let mut i = 0;
+        while let Some(t) = next_tag(&mut rest) {
             if i % (1 << 16) == 0 {
                 self.pack.go_on()?;
             }
+            i += 1;
             if t.closes {
                 match t.name {
                     b"object" => {
                         if let Some((id, mut o)) = object.take() {
+                            o.count += settle(vec![std::mem::take(&mut single.0)], &mut self.fine_left, self.max_tris, cancel, &mut o.tris, &mut o.colours, &mut pictured)?;
                             lay(std::mem::take(&mut pictured), &mut self.fine_left, self.pack.cancel, &mut o.tris, &mut o.colours);
                             self.pack.go_on()?;
                             model.objects.insert(id, o);
@@ -717,76 +893,58 @@ impl Build<'_> {
                 continue;
             }
             match t.name {
-                b"vertex" if object.is_some() => {
-                    let mut p = [f32::NAN; 3];
-                    for (k, v) in t.attrs() {
-                        if let [axis @ b'x'..=b'z'] = k {
-                            p[(axis - b'x') as usize] = number(v).map_or(f32::NAN, |n| n.0);
+                // the two long lists of an object, nearly all of the file: by several threads
+                b"vertices" if object.is_some() && !t.empty => {
+                    let Some((list, after)) = inside(rest, b"vertices") else { continue };
+                    let read = |p: &[u8]| tags(p).filter(|t| t.name == b"vertex" && !t.closes).map(|t| vertex(&t)).collect();
+                    let mut all = vec![std::mem::take(&mut points)];
+                    all.par_extend(list.into_par_iter().map(|p| if cancel.load(Ordering::Relaxed) { Vec::new() } else { read(p) }));
+                    points = joined(all, cancel);
+                    self.pack.go_on()?;
+                    rest = after;
+                }
+                b"triangles" if !t.empty => {
+                    let Some((_, o)) = &mut object else { continue };
+                    let Some((list, after)) = inside(rest, b"triangles") else { continue };
+                    let triangles = |p| tags(p).filter(|t: &Tag| t.name == b"triangle" && !t.closes);
+                    // (only the parts of an object go by the number of a triangle)
+                    let mut from = vec![count; list.len()];
+                    if !parts.is_empty() {
+                        let each: Vec<u32> = list.par_iter().map(|p| triangles(*p).count() as u32).collect();
+                        for (from, n) in from.iter_mut().zip(each) {
+                            *from = count;
+                            count += n;
                         }
                     }
-                    points.push(p);
+                    let around = Around { points: &points, groups: &groups, pictures: &pictures, property, parts: &parts };
+                    let room = Room::new(self.max_tris.saturating_sub(o.tris.len() + pictured.len()), cancel);
+                    let runs: Result<Vec<Run>, Error> = list
+                        .into_par_iter()
+                        .zip(from)
+                        .map(|(p, from)| {
+                            let (mut run, mut cut, mut said) = (Run::default(), Vec::new(), 0);
+                            for (i, t) in triangles(p).enumerate() {
+                                around.triangle(&t, from + i as u32, &mut cut, &mut run);
+                                if run.len() - said > 4096 {
+                                    room.take(run.len() - said)?;
+                                    said = run.len();
+                                }
+                            }
+                            room.take(run.len() - said)?;
+                            Ok(run)
+                        })
+                        .collect();
+                    let mut runs = runs?;
+                    runs.insert(0, std::mem::take(&mut single.0));
+                    o.count += settle(runs, &mut self.fine_left, self.max_tris, cancel, &mut o.tris, &mut o.colours, &mut pictured)?;
+                    rest = after;
                 }
+                b"vertex" if object.is_some() => points.push(vertex(&t)),
                 b"triangle" => {
                     let Some((_, o)) = &mut object else { continue };
-                    let (mut v, mut p) = ([None; 3], [None; 3]);
-                    let (mut pid, mut tree) = (None, b"".as_slice());
-                    for (k, value) in t.attrs() {
-                        match k {
-                            [b'v', n @ b'1'..=b'3'] => v[(n - b'1') as usize] = int(value),
-                            [b'p', n @ b'1'..=b'3'] => p[(n - b'1') as usize] = int(value),
-                            b"pid" => pid = int(value),
-                            b"paint_color" | b"mmu_segmentation" => tree = value,
-                            _ => {}
-                        }
-                    }
+                    Around { points: &points, groups: &groups, pictures: &pictures, property, parts: &parts }.triangle(&t, count, &mut single.1, &mut single.0);
                     count += 1;
-                    let mut plain = PLAIN;
-                    if let Some((_, _, part)) = runs.iter().find(|(first, last, _)| (*first..=*last).contains(&(count - 1))) {
-                        if !part.solid {
-                            continue;
-                        }
-                        if part.filament > 0 {
-                            plain = FILAMENT | part.filament & 0xffff;
-                        }
-                    }
-                    let corner = |i: Option<u32>| points.get(i? as usize).copied();
-                    let (Some(a), Some(b), Some(c)) = (corner(v[0]), corner(v[1]), corner(v[2])) else { continue };
-                    let tri = [a, b, c];
-                    if !finite(&tri) {
-                        continue;
-                    }
-                    o.count += 1;
-                    let first = p[0].or(property.1);
-                    let looks = pid.or(property.0).and_then(|id| groups.get(&id)).and_then(|g| {
-                        let at = |i: Option<u32>| g.looks.get(i.or(first)? as usize).copied();
-                        Some((g.picture, [at(p[0])?, at(p[1])?, at(p[2])?]))
-                    });
-                    if let Some((_, l)) = looks
-                        && l[0].colour != PLAIN
-                    {
-                        plain = l[0].colour;
-                    }
-                    if !tree.is_empty() {
-                        pieces.clear();
-                        if painted(tree, tri, plain, &mut pieces).is_none() {
-                            pieces.clear();
-                            pieces.push((tri, plain));
-                        }
-                        o.tris.extend(pieces.iter().map(|p| p.0));
-                        o.colours.extend(pieces.iter().map(|p| p.1));
-                    } else if let Some((Some(picture), l)) = looks
-                        && let Some(picture) = pictures.get(&picture)
-                        && let (Some(a), Some(b), Some(c)) = (l[0].uv, l[1].uv, l[2].uv)
-                    {
-                        pictured.push(Pictured { tri, uv: [a, b, c], picture: picture.clone(), under: Some(plain), tint: PLAIN });
-                    } else {
-                        let l = looks.map_or([plain; 3], |(_, l)| l.map(|l| if l.colour == PLAIN { plain } else { l.colour }));
-                        graded(&tri, l, &mut self.fine_left, |t, c| {
-                            o.tris.push(t);
-                            o.colours.push(c);
-                        });
-                    }
-                    if o.tris.len() + pictured.len() > self.max_tris {
+                    if o.tris.len() + pictured.len() + single.0.len() > self.max_tris {
                         return Err(Error::TooBig);
                     }
                 }
@@ -795,9 +953,10 @@ impl Build<'_> {
                     property = (t.int(b"pid"), t.int(b"pindex"));
                     points.clear();
                     pictured.clear();
+                    single.0 = Run::default();
                     count = 0;
                     // (the settings speak of the first model's objects)
-                    runs = if is_root { self.slicer.runs.get(&id).cloned().unwrap_or_default() } else { Vec::new() };
+                    parts = if is_root { self.slicer.runs.get(&id).cloned().unwrap_or_default() } else { Vec::new() };
                     if !t.empty {
                         object = Some((id, Object { other: t.get(b"type") == Some(b"other"), ..Default::default() }));
                     }
@@ -1173,5 +1332,63 @@ mod tests {
         assert_eq!(saved_picture(pack("Thumbnails/a.png", named)).map(|p| (p.width(), p.height())), Some((3, 2)));
         assert!(saved_picture(pack("Metadata/plate_1.png", "<Relationships/>")).is_some());
         assert!(saved_picture(pack("other.png", "<Relationships/>")).is_none() && saved_picture(Cursor::new(b"PK")).is_none());
+    }
+
+    /// Points and triangles enough for several threads. `odd`: with a comment in each list, so that one thread reads them all.
+    fn large(odd: bool, triangle: impl Fn(usize) -> String) -> String {
+        const SIDE: usize = 160;
+        let odd = if odd { "<!-- </vertices> <triangle v1=\"0\"/> -->" } else { "" };
+        let mut s = String::from("<vertices>");
+        (0..SIDE * SIDE).for_each(|i| s += &format!("<vertex x=\"{}.{:030}\" y=\"{}\" z=\"{}\"/>\n", i % SIDE, i, i / SIDE, i % 7));
+        s += &format!("{odd}</vertices><triangles>{odd}");
+        let (mut n, mut i) = (0, 0);
+        while i < SIDE * (SIDE - 1) {
+            if i % SIDE < SIDE - 1 {
+                for v in [[i, i + 1, i + SIDE], [i + 1, i + SIDE + 1, i + SIDE]] {
+                    s += &format!("<triangle v1=\"{}\" v2=\"{}\" v3=\"{}\" {}/>\n", v[0], v[1], v[2], triangle(n));
+                    n += 1;
+                }
+            }
+            i += 1;
+        }
+        s + "</triangles>"
+    }
+
+    #[test]
+    fn many_threads_read_what_one_does() {
+        let groups = "<m:colorgroup id=\"5\"><m:color color=\"#FF0000\"/><m:color color=\"#0000FF\"/><m:color color=\"#FF2000\"/></m:colorgroup>";
+        let config = "<config><object id=\"1\"><volume firstid=\"0\" lastid=\"30000\"><metadata key=\"extruder\" value=\"3\"/></volume><volume firstid=\"30001\" lastid=\"40000\"><metadata key=\"volume_type\" value=\"ParameterModifier\"/></volume></object></config>";
+        // colours that change across a triangle (more of them than may be cut), painted ones, broken ones
+        let looks: [&dyn Fn(usize) -> String; 3] = [
+            &|n| format!("pid=\"5\" p1=\"{}\" p2=\"{}\" p3=\"{}\"", n % 3, n / 3 % 3, n / 9 % 2),
+            &|n| if n % 5 == 0 { "slic3rpe:mmu_segmentation=\"8441\"".into() } else { String::new() },
+            &|n| if n % 1000 == 7 { "v3=\"99999999\"".into() } else { format!("pid=\"5\" p1=\"{}\"", n % 4) },
+        ];
+        for look in looks {
+            let read = |odd| {
+                let model = format!("<model><resources>{groups}<object id=\"1\"><mesh>{}</mesh></object></resources><build><item objectid=\"1\"/></build></model>", large(odd, look));
+                assert!(model.len() > 3 << 20);
+                open(&[("3D/3dmodel.model", model.as_bytes()), ("Metadata/Slic3r_PE_model.config", config.as_bytes())]).unwrap()
+            };
+            let (many, one) = (read(false), read(true));
+            assert!(many.0.len() > 40_000 && many.2 == one.2);
+            assert!(many.0 == one.0 && many.1 == one.1);
+        }
+    }
+
+    #[test]
+    fn objects_in_parts_of_their_own() {
+        let one = |x: usize| format!("<model><resources><object id=\"1\"><mesh><vertices><vertex x=\"{x}\" y=\"0\" z=\"0\"/><vertex x=\"{x}\" y=\"1\" z=\"0\"/><vertex x=\"{x}\" y=\"0\" z=\"1\"/></vertices><triangles><triangle v1=\"0\" v2=\"1\" v3=\"2\"/></triangles></mesh></object></resources></model>");
+        // (more than are unpacked at once, one asked for twice, one that is not there)
+        let items: String = (0..150).chain([3, 999]).map(|n| format!("<item objectid=\"1\" p:path=\"/3D/Objects/Part_{n}.model\"/>")).collect();
+        let mut parts = vec![("3D/3dmodel.model".to_string(), format!("<model><build>{items}</build></model>"))];
+        parts.extend((0..150).map(|n| (format!("3D/Objects/Part_{n}.model"), one(n))));
+        let parts: Vec<(&str, &[u8])> = parts.iter().map(|(n, d)| (n.as_str(), d.as_bytes())).collect();
+        let f = open(&parts).unwrap();
+        assert_eq!(f.0.iter().map(|t| t[0][0] as usize).collect::<Vec<_>>(), (0..150).chain([3]).collect::<Vec<_>>());
+        // what may be unpacked is counted for all of them together
+        let all: usize = parts.iter().map(|p| p.1.len()).sum();
+        assert_eq!(from(&pack(&parts), all as u64, &AtomicBool::new(false)).unwrap().2, 151);
+        assert!(matches!(from(&pack(&parts), all as u64 - 1, &AtomicBool::new(false)), Err(Error::TooBig)));
     }
 }

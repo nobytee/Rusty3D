@@ -3,11 +3,11 @@
 
 use std::io::Cursor;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use rayon::prelude::*;
 
-use crate::parse::{finite, triangulate};
+use crate::parse::{finite, joined, triangulate};
 use crate::space::V;
 use crate::{Error, PLAIN, Tri};
 
@@ -118,17 +118,149 @@ fn cut(t: &Tri, n: usize, mut f: impl FnMut(Tri, [f32; 3])) {
     }
 }
 
+/// Into how many steps the sides of a triangle with these colours at its corners are to be cut: one for each 16 of 255 the colour
+/// changes from corner to corner.
+fn steps(l: [u32; 3]) -> usize {
+    let far = |a: u32, b: u32| (0..3).map(|k| (a >> (8 * k) & 0xff).abs_diff(b >> (8 * k) & 0xff)).max().unwrap_or(0);
+    (far(l[0], l[1]).max(far(l[1], l[2])).max(far(l[2], l[0])) as usize).div_ceil(16).max(1)
+}
+
+/// The one colour of a triangle that is not cut.
+fn whole(l: [u32; 3]) -> u32 {
+    if l[0] == l[1] && l[1] == l[2] { l[0] } else { mixed(l.iter().map(|c| (*c, 1.0))) }
+}
+
 /// A triangle with a colour at each corner, in as many pieces as the change of colour needs.
 pub fn graded(tri: &Tri, l: [u32; 3], fine_left: &mut usize, mut push: impl FnMut(Tri, u32)) {
-    // one step for each 16 of 255 the colour changes from corner to corner
-    let far = |a: u32, b: u32| (0..3).map(|k| (a >> (8 * k) & 0xff).abs_diff(b >> (8 * k) & 0xff)).max().unwrap_or(0);
-    let n = (far(l[0], l[1]).max(far(l[1], l[2])).max(far(l[2], l[0])) as usize).div_ceil(16).max(1);
+    let n = steps(l);
     if n == 1 || n * n > *fine_left {
-        push(*tri, if l[0] == l[1] && l[1] == l[2] { l[0] } else { mixed(l.iter().map(|c| (*c, 1.0))) });
+        push(*tri, whole(l));
         return;
     }
     *fine_left -= n * n;
     cut(tri, n, |t, s| push(t, mixed(l.iter().copied().zip(s))));
+}
+
+/// What one thread has made of its run of a file: the triangles in their order, and those of them whose colour changes across them.
+///
+/// WHY these are not cut at once: how many more triangles there may be ([`FINE`]) goes by the order in the file, and a model must look
+/// the same however many threads read it. So what is cut is said for all runs in one go, by [`settle`]; the work itself is shared.
+#[derive(Default)]
+pub struct Run {
+    pub tris: Vec<Tri>,
+    pub colours: Vec<u32>,
+    pub pictured: Vec<Pictured>,
+    /// How many triangles they were in the file.
+    pub count: usize,
+    /// Which of `tris`, the colours at its corners, and into how many steps it is cut.
+    graded: Vec<(u32, [u32; 3], u32)>,
+}
+
+impl Run {
+    pub fn len(&self) -> usize {
+        self.tris.len() + self.pictured.len()
+    }
+
+    pub fn push(&mut self, t: Tri, colour: u32) {
+        self.tris.push(t);
+        self.colours.push(colour);
+    }
+
+    /// One with a colour at each corner.
+    pub fn graded(&mut self, t: Tri, l: [u32; 3]) {
+        let n = steps(l);
+        if n > 1 {
+            self.graded.push((self.tris.len() as u32, l, n as u32));
+        }
+        self.push(t, whole(l));
+    }
+
+    /// A face with any number of corners.
+    pub fn face(&mut self, at: &[V], skin: Skin) {
+        faced(at, &skin, |tri, look| {
+            self.count += 1;
+            match look {
+                Ok(l) => self.graded(tri, l),
+                Err(p) => self.pictured.push(p),
+            }
+        });
+    }
+
+    /// With the triangles in pieces that are to be.
+    fn cut(self) -> (Vec<Tri>, Vec<u32>) {
+        let more: usize = self.graded.iter().map(|g| (g.2 * g.2) as usize - 1).sum();
+        if more == 0 {
+            return (self.tris, self.colours);
+        }
+        let (mut tris, mut colours) = (Vec::with_capacity(self.tris.len() + more), Vec::with_capacity(self.tris.len() + more));
+        let mut from = 0;
+        for (i, l, n) in self.graded.iter().filter(|g| g.2 > 1) {
+            let i = *i as usize;
+            tris.extend_from_slice(&self.tris[from..i]);
+            colours.extend_from_slice(&self.colours[from..i]);
+            cut(&self.tris[i], *n as usize, |t, s| {
+                tris.push(t);
+                colours.push(mixed(l.iter().copied().zip(s)));
+            });
+            from = i + 1;
+        }
+        tris.extend_from_slice(&self.tris[from..]);
+        colours.extend_from_slice(&self.colours[from..]);
+        (tris, colours)
+    }
+}
+
+/// Puts what the threads made behind what is there. Gives how many triangles these were in the file.
+pub fn settle(mut runs: Vec<Run>, fine_left: &mut usize, max: usize, cancel: &AtomicBool, tris: &mut Vec<Tri>, colours: &mut Vec<u32>, pictured: &mut Vec<Pictured>) -> Result<usize, Error> {
+    let mut all = tris.len() + pictured.len();
+    let mut count = 0;
+    for r in &mut runs {
+        (all, count) = (all + r.len(), count + r.count);
+        for (.., n) in &mut r.graded {
+            let pieces = (*n * *n) as usize;
+            if pieces > *fine_left {
+                *n = 1;
+            } else {
+                *fine_left -= pieces;
+                all += pieces - 1;
+            }
+        }
+        pictured.append(&mut r.pictured);
+    }
+    if all > max {
+        return Err(Error::TooBig);
+    }
+    let (t, c): (Vec<_>, Vec<_>) = runs.into_par_iter().map(|r| if cancel.load(Ordering::Relaxed) { Default::default() } else { r.cut() }).unzip();
+    crate::going(cancel)?;
+    let (t, c) = rayon::join(|| joined(t, cancel), || joined(c, cancel));
+    crate::going(cancel)?;
+    if tris.is_empty() {
+        (*tris, *colours) = (t, c);
+    } else {
+        tris.extend_from_slice(&t);
+        colours.extend_from_slice(&c);
+    }
+    Ok(count)
+}
+
+/// How much the threads that read one model may still make together. (A file can say much with few bytes: the triangles have to stop
+/// before all of it is made, not after.)
+pub struct Room<'a> {
+    left: AtomicI64,
+    cancel: &'a AtomicBool,
+}
+
+impl<'a> Room<'a> {
+    pub fn new(left: usize, cancel: &'a AtomicBool) -> Self {
+        Room { left: AtomicI64::new(left.try_into().unwrap_or(i64::MAX)), cancel }
+    }
+
+    /// `n` more triangles are made; an error when the reader has to stop.
+    pub fn take(&self, n: usize) -> Result<(), Error> {
+        crate::going(self.cancel)?;
+        let n = n as i64;
+        if self.left.fetch_sub(n, Ordering::Relaxed) < n { Err(Error::TooBig) } else { Ok(()) }
+    }
 }
 
 /// A triangle with a picture on it. They wait until all are known: how finely they are cut depends on how many there are.
@@ -185,9 +317,31 @@ impl Skin<'_> {
     }
 }
 
+/// The triangles of a face, each with the colours at its corners or with its picture.
+fn faced(at: &[V], skin: &Skin, mut f: impl FnMut(Tri, Result<[u32; 3], Pictured>)) {
+    if at.len() < 3 {
+        return;
+    }
+    triangulate(at, |i| {
+        let tri = i.map(|i| at[i]);
+        if !finite(&tri) {
+            return;
+        }
+        let look = match skin.picture {
+            Some((picture, uv)) => {
+                let under = (!picture.holes).then_some(skin.colour);
+                Err(Pictured { tri, uv: i.map(|i| uv[i]), picture: picture.clone(), under, tint: skin.colour })
+            }
+            None => Ok(skin.corners.map_or([skin.colour; 3], |c| i.map(|i| times(c[i], skin.colour)))),
+        };
+        f(tri, look);
+    });
+}
+
 /// Where the readers put their faces.
 pub struct Canvas<'a> {
     tris: Vec<Tri>,
+    /// One for each triangle; or shorter, and all from there on are [`PLAIN`]: see [`Canvas::colour_all`].
     colours: Vec<u32>,
     count: usize,
     fine_left: usize,
@@ -210,45 +364,73 @@ impl<'a> Canvas<'a> {
         if self.tris.len() + self.pictured.len() > self.max {
             return Err(Error::TooBig);
         }
-        if at.len() < 3 {
-            return Ok(());
-        }
-        triangulate(at, |i| {
-            let tri = i.map(|i| at[i]);
-            if !finite(&tri) {
-                return;
-            }
+        self.colour_all();
+        faced(at, &skin, |tri, look| {
             self.count += 1;
-            if let Some((picture, uv)) = skin.picture {
-                let under = (!picture.holes).then_some(skin.colour);
-                self.pictured.push(Pictured { tri, uv: i.map(|i| uv[i]), picture: picture.clone(), under, tint: skin.colour });
-                return;
+            match look {
+                Ok(l) => graded(&tri, l, &mut self.fine_left, |t, c| {
+                    self.tris.push(t);
+                    self.colours.push(c);
+                }),
+                Err(p) => self.pictured.push(p),
             }
-            let l = skin.corners.map_or([skin.colour; 3], |c| i.map(|i| times(c[i], skin.colour)));
-            graded(&tri, l, &mut self.fine_left, |t, c| {
-                self.tris.push(t);
-                self.colours.push(c);
-            });
         });
         Ok(())
     }
 
+    /// Makes the list of colours as long as that of the triangles.
+    fn colour_all(&mut self) {
+        if self.colours.len() < self.tris.len() {
+            self.colours.resize(self.tris.len(), PLAIN);
+        }
+    }
+
+    /// What the threads made of a file they read side by side.
+    pub fn runs(&mut self, runs: Vec<Run>) -> Result<(), Error> {
+        self.colour_all();
+        self.count += settle(runs, &mut self.fine_left, self.max, self.cancel, &mut self.tris, &mut self.colours, &mut self.pictured)?;
+        Ok(())
+    }
+
+    /// How many more triangles it holds.
+    pub fn room(&self) -> usize {
+        self.max.saturating_sub(self.tris.len() + self.pictured.len())
+    }
+
     /// Many triangles of one colour each, made side by side; `one` gives each its corners (`None`: it has none).
     pub fn many(&mut self, n: usize, colour: u32, one: impl Fn(usize) -> Option<Tri> + Sync) -> Result<(), Error> {
-        const RUN: usize = 1 << 14;
+        const RUN: usize = 1 << 12;
         if self.tris.len() + self.pictured.len() + n > self.max {
             return Err(Error::TooBig);
         }
-        let cancel = self.cancel;
-        let made: Vec<Vec<Tri>> = (0..n.div_ceil(RUN))
-            .into_par_iter()
-            .map(|r| if cancel.load(Ordering::Relaxed) { Vec::new() } else { (r * RUN..n.min((r + 1) * RUN)).filter_map(&one).filter(finite).collect() })
-            .collect();
+        let (cancel, had) = (self.cancel, self.tris.len());
+        // (straight into their place, as nearly always all of them are good; the others are taken out afterwards)
+        let broken = AtomicBool::new(false);
+        self.tris.par_extend((0..n).into_par_iter().with_min_len(RUN).map(|i| match one(i) {
+            _ if cancel.load(Ordering::Relaxed) => [[0.0; 3]; 3],
+            Some(t) if finite(&t) => t,
+            _ => {
+                broken.store(true, Ordering::Relaxed);
+                [[f32::NAN; 3]; 3]
+            }
+        }));
         crate::going(cancel)?;
-        let all = made.iter().map(Vec::len).sum();
-        self.tris.reserve(all);
-        made.iter().for_each(|m| self.tris.extend_from_slice(m));
-        self.colours.resize(self.tris.len(), colour);
+        if broken.into_inner() {
+            let mut to = had;
+            for i in had..self.tris.len() {
+                if finite(&self.tris[i]) {
+                    self.tris[to] = self.tris[i];
+                    to += 1;
+                }
+            }
+            self.tris.truncate(to);
+        }
+        let all = self.tris.len() - had;
+        // (a model without colours has no list of them in the end: none is made then)
+        if colour != PLAIN {
+            self.colours.resize(had, PLAIN);
+            self.colours.par_extend((0..all).into_par_iter().with_min_len(RUN).map(|_| colour));
+        }
         self.count += all;
         Ok(())
     }
@@ -257,10 +439,13 @@ impl<'a> Canvas<'a> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
+        if !self.pictured.is_empty() || !self.colours.is_empty() {
+            self.colour_all();
+        }
         lay(self.pictured, &mut self.fine_left, self.cancel, &mut self.tris, &mut self.colours);
         crate::going(self.cancel)?;
         // (a model without any colour is drawn as an STL is)
-        if self.colours.iter().all(|c| *c == PLAIN) {
+        if self.colours.par_iter().with_min_len(1 << 14).all(|c| *c == PLAIN) {
             self.colours = Vec::new();
         }
         Ok((self.tris, self.colours, self.count))

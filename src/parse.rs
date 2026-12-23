@@ -141,12 +141,14 @@ pub(crate) fn finite(t: &Tri) -> bool {
     t.iter().flatten().all(|v| v.is_finite())
 }
 
-/// Cuts `data` into pieces of about [`PIECE`] bytes; `next` says where, at or after a place, a piece may begin.
+/// Cuts `data` into pieces of about [`PIECE`] bytes, or less when it is short; `next` says where, at or after a place, a piece may begin.
 pub(crate) fn pieces(data: &[u8], next: impl Fn(&[u8], usize) -> Option<usize>) -> Vec<&[u8]> {
-    let mut out = Vec::with_capacity(data.len() / PIECE + 1);
+    // (by the length alone, never by how many threads there are: the same file is always cut in the same places)
+    let piece = (data.len() / 32).clamp(PIECE / 16, PIECE);
+    let mut out = Vec::with_capacity(data.len() / piece + 1);
     let mut from = 0;
-    while data.len() - from > PIECE {
-        let Some(to) = next(data, from + PIECE).filter(|&to| to < data.len()) else { break };
+    while data.len() - from > piece {
+        let Some(to) = next(data, from + piece).filter(|&to| to < data.len()) else { break };
         out.push(&data[from..to]);
         from = to;
     }
@@ -314,13 +316,14 @@ pub(crate) fn lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-fn joined(parts: Vec<Vec<Tri>>, cancel: &AtomicBool) -> Vec<Tri> {
+/// The parts one after the other, copied by several threads.
+pub(crate) fn joined<T: Copy + Default + Send + Sync>(parts: Vec<Vec<T>>, cancel: &AtomicBool) -> Vec<T> {
     if parts.len() == 1 {
         return parts.into_iter().next().unwrap_or_default();
     }
-    let mut out = vec![[[0.0; 3]; 3]; parts.iter().map(Vec::len).sum()];
+    let mut out = vec![T::default(); parts.iter().map(Vec::len).sum()];
     let mut rest = out.as_mut_slice();
-    let places: Vec<(&mut [Tri], Vec<Tri>)> = parts
+    let places: Vec<(&mut [T], Vec<T>)> = parts
         .into_iter()
         .map(|p| {
             let (this, more) = std::mem::take(&mut rest).split_at_mut(p.len());

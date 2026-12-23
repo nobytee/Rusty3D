@@ -1,9 +1,13 @@
 //! PLY to triangles: what 3D scanners and Blender write. Its head says what is in it and how it is written, value by value.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use rayon::prelude::*;
+
 use crate::near::Near;
-use crate::paint::{Canvas, Found, Picture, Skin, Tile, rgb_of};
-use crate::parse::{lines, number};
-use crate::{Error, PLAIN};
+use crate::paint::{Canvas, Found, Picture, Room, Run, Skin, Tile, rgb_of};
+use crate::parse::{joined, lines, number};
+use crate::{Error, PLAIN, going};
 
 pub fn is_ply_head(head: &[u8]) -> bool {
     matches!(head, [b'p', b'l', b'y', b'\r' | b'\n', ..])
@@ -36,6 +40,16 @@ impl Kind {
         })
     }
 
+    /// How many bytes it takes in a binary file.
+    fn size(self) -> usize {
+        match self {
+            Kind::I8 | Kind::U8 => 1,
+            Kind::I16 | Kind::U16 => 2,
+            Kind::I32 | Kind::U32 | Kind::F32 => 4,
+            Kind::F64 => 8,
+        }
+    }
+
     /// The value that stands for a full colour.
     fn full(self) -> f64 {
         match self {
@@ -66,6 +80,7 @@ enum How {
     Big,
 }
 
+#[derive(Clone, Copy)]
 struct Values<'a> {
     rest: &'a [u8],
     how: How,
@@ -162,13 +177,138 @@ fn part(name: &[u8]) -> Option<usize> {
     }
 }
 
+/// How many rows a thread takes at a time.
+const ROWS: u64 = 1 << 12;
+
+/// Cuts the rows of an element for the threads, and goes behind them; `false`: the file ends before the last one. `None` when it cannot
+/// be said where a row begins without reading those before it.
+#[allow(clippy::type_complexity)]
+fn parts<'a>(v: &mut Values<'a>, e: &Element, cancel: &AtomicBool) -> Result<Option<(Vec<(Values<'a>, u64)>, bool)>, Error> {
+    let mut out = Vec::new();
+    let mut part = |rest: &'a [u8], rows: u64| out.push((Values { rest, how: v.how }, rows));
+    if v.how == How::Text {
+        // every program writes a row a line. (Nothing says it has to: `side_by_side` sees whether it was so.)
+        let (mut from, mut n) = (0, 0);
+        for i in memchr::memchr_iter(b'\n', v.rest) {
+            if n == e.count {
+                break;
+            }
+            n += 1;
+            if n % ROWS == 0 || n == e.count {
+                going(cancel)?;
+                part(&v.rest[from..=i], (n - 1) % ROWS + 1);
+                from = i + 1;
+            }
+        }
+        if n + 1 == e.count {
+            // (the last line of a file may have no end)
+            n += 1;
+            part(&v.rest[from..], (n - 1) % ROWS + 1);
+            from = v.rest.len();
+        }
+        v.rest = &v.rest[from..];
+        return Ok((n == e.count).then_some((out, true)));
+    }
+    if let Some((row, n)) = alike(v, e, cancel) {
+        let (these, rest) = v.rest.split_at(n * row);
+        these.chunks(ROWS as usize * row).for_each(|c| part(c, (c.len() / row) as u64));
+        v.rest = rest;
+        return Ok(Some((out, n as u64 == e.count)));
+    }
+    // the rows are of different length, but only the lengths of their lists have to be read to know it
+    let mut at = *v;
+    let mut next = || {
+        for p in &e.props {
+            let bytes = match p.list {
+                Some(count) => usize::try_from(at.next(count)? as u64).ok()?.checked_mul(p.kind.size())?,
+                None => p.kind.size(),
+            };
+            at.rest = at.rest.get(bytes..)?;
+        }
+        Some(at.rest)
+    };
+    let (mut from, mut n) = (v.rest, 0);
+    while n < e.count {
+        let Some(rest) = next() else { break };
+        v.rest = rest;
+        n += 1;
+        if n % ROWS == 0 {
+            going(cancel)?;
+            part(from, ROWS);
+            from = rest;
+        }
+    }
+    part(from, n % ROWS);
+    Ok(Some((out, n == e.count)))
+}
+
+/// How long the rows of a binary file are, when all are as long as the first (most files have nothing but triangles), and how many there
+/// are.
+fn alike(v: &Values, e: &Element, cancel: &AtomicBool) -> Option<(usize, usize)> {
+    let mut at = *v;
+    // where the lengths of the lists are, and what they are in the first row
+    let mut said = Vec::new();
+    for p in &e.props {
+        let mut bytes = p.kind.size();
+        if let Some(count) = p.list {
+            let from = v.rest.len() - at.rest.len();
+            bytes = usize::try_from(at.next(count)? as u64).ok()?.checked_mul(bytes)?;
+            said.push(from..from + count.size());
+        }
+        at.rest = at.rest.get(bytes..)?;
+    }
+    let row = v.rest.len() - at.rest.len();
+    let n = usize::try_from(e.count).unwrap_or(usize::MAX).min(v.rest.len() / row);
+    let same = |r: &[u8]| said.iter().all(|s| r[s.clone()] == v.rest[s.clone()]);
+    let all = said.is_empty() || v.rest[..n * row].par_chunks(ROWS as usize * row).all(|c| cancel.load(Ordering::Relaxed) || c.chunks_exact(row).all(same));
+    all.then_some((row, n))
+}
+
+/// Reads the rows of an element, each run of them into a `T` of its own. `read` gets the values, how many rows of them to take, and how
+/// much there is room for; it says `false` when the values end before. So does this.
+fn side_by_side<'a, T: Default + Send>(v: &mut Values<'a>, e: &Element, most: usize, cancel: &AtomicBool, read: impl Fn(&mut Values<'a>, u64, &mut T, &Room) -> Result<bool, Error> + Sync) -> Result<(Vec<T>, bool), Error> {
+    let text = v.how == How::Text;
+    let start = *v;
+    if let Some((parts, whole)) = parts(v, e, cancel)? {
+        let room = Room::new(most, cancel);
+        let made: Result<Vec<Option<T>>, Error> = parts
+            .into_par_iter()
+            .map(|(mut v, rows)| {
+                let mut out = T::default();
+                let fits = read(&mut v, rows, &mut out, &room)? && (!text || v.rest.iter().all(u8::is_ascii_whitespace));
+                Ok(fits.then_some(out))
+            })
+            .collect();
+        match made {
+            Err(e) if !text || matches!(e, Error::Cancelled) => return Err(e),
+            Ok(made) if made.iter().all(Option::is_some) => return Ok((made.into_iter().flatten().collect(), whole)),
+            // (rows that do not keep to the lines: one after the other, then)
+            _ => {}
+        }
+        *v = start;
+    } else {
+        *v = start;
+    }
+    let mut out = T::default();
+    let whole = read(v, e.count, &mut out, &Room::new(most, cancel))?;
+    Ok((vec![out], whole))
+}
+
+#[derive(Default)]
+struct Points {
+    at: Vec<[f32; 3]>,
+    colours: Vec<u32>,
+    on_picture: Vec<[f32; 2]>,
+}
+
 pub fn read(data: &[u8], near: &Near, max: u64) -> Result<Found, Error> {
     let h = head(data).ok_or(Error::Empty)?;
-    let mut canvas = Canvas::new(max, near.cancel);
+    let cancel = near.cancel;
+    let mut canvas = Canvas::new(max, cancel);
     let mut v = Values { rest: h.data, how: h.how };
-    let (mut points, mut colours, mut on_picture) = (Vec::new(), Vec::new(), Vec::new());
+    let mut points = Points::default();
     // (a file that ends too soon shows what is there)
-    'all: for e in h.elements.iter().filter(|e| !e.props.is_empty()) {
+    for e in h.elements.iter().filter(|e| !e.props.is_empty()) {
         if e.name == b"vertex" {
             // where each value goes: the place, the colour, the place on the picture
             let slot = |p: &Prop| match p.name {
@@ -182,107 +322,168 @@ pub fn read(data: &[u8], near: &Near, max: u64) -> Result<Found, Error> {
             let slots: Vec<(usize, f64)> = e.props.iter().map(|p| (slot(p), if part(p.name).is_some() { p.kind.full() } else { 1.0 })).collect();
             let has = |s: usize| slots.iter().any(|(x, _)| *x == s);
             let (coloured, placed) = (has(3) && has(4) && has(5), has(6) && has(7) && !h.pictures.is_empty());
-            for i in 0..e.count {
-                if i % 4096 == 0 {
-                    near.go_on()?;
-                }
+            let row = |v: &mut Values| {
                 let mut row = [0.0f32; 9];
                 for (p, (slot, full)) in e.props.iter().zip(&slots) {
                     if let Some(count) = p.list {
-                        let Some(n) = v.next(count) else { break 'all };
-                        for _ in 0..n as u64 {
-                            if v.next(p.kind).is_none() {
-                                break 'all;
-                            }
+                        for _ in 0..v.next(count)? as u64 {
+                            v.next(p.kind)?;
                         }
                         continue;
                     }
-                    let Some(x) = v.next(p.kind) else { break 'all };
-                    row[*slot] = (x / full) as f32;
+                    row[*slot] = (v.next(p.kind)? / full) as f32;
                 }
-                points.push([row[0], row[1], row[2]]);
-                if coloured {
-                    colours.push(rgb_of([row[3], row[4], row[5]]));
+                Some(row)
+            };
+            // nothing but places: straight into the list
+            if !coloured && !placed && h.how != How::Text && points.at.is_empty()
+                && let Some((len, n)) = alike(&v, e, cancel)
+            {
+                let (rows, rest) = v.rest.split_at(n * len);
+                points.at = rows.par_chunks_exact(len).with_min_len(ROWS as usize).map(|r| row(&mut Values { rest: r, how: h.how }).map_or([f32::NAN; 3], |r| [r[0], r[1], r[2]])).collect();
+                v.rest = rest;
+                going(cancel)?;
+                if (n as u64) < e.count {
+                    break;
                 }
-                if placed {
-                    on_picture.push([row[6], row[7]]);
+                continue;
+            }
+            let (made, whole) = side_by_side(&mut v, e, 0, cancel, |v, rows, out: &mut Points, _| {
+                for i in 0..rows {
+                    if i % 4096 == 0 {
+                        going(cancel)?;
+                    }
+                    let Some(row) = row(v) else { return Ok(false) };
+                    out.at.push([row[0], row[1], row[2]]);
+                    if coloured {
+                        out.colours.push(rgb_of([row[3], row[4], row[5]]));
+                    }
+                    if placed {
+                        out.on_picture.push([row[6], row[7]]);
+                    }
                 }
+                Ok(true)
+            })?;
+            let (mut at, mut colours, mut on_picture) = (vec![std::mem::take(&mut points.at)], vec![std::mem::take(&mut points.colours)], vec![std::mem::take(&mut points.on_picture)]);
+            for p in made {
+                (at.push(p.at), colours.push(p.colours), on_picture.push(p.on_picture));
+            }
+            points = Points { at: joined(at, cancel), colours: joined(colours, cancel), on_picture: joined(on_picture, cancel) };
+            going(cancel)?;
+            if !whole {
+                break;
             }
             continue;
         }
-        let (mut face, mut uv, mut at, mut corner_colours, mut corner_uv) = (Vec::<f64>::new(), Vec::<f64>::new(), Vec::new(), Vec::new(), Vec::new());
-        for i in 0..e.count {
-            if i % 4096 == 0 {
-                near.go_on()?;
+        let pictures: Vec<Option<Picture>> = if !points.on_picture.is_empty() || e.props.iter().any(|p| p.name == b"texcoord") {
+            h.pictures.iter().map(|n| near.picture(n).map(|image| Picture { image, tile: [Tile::Wrap; 2], holes: false })).collect()
+        } else {
+            Vec::new()
+        };
+        // nothing but triangles without a colour: straight to their place
+        if e.name == b"face" && h.how != How::Text && points.colours.is_empty() && pictures.is_empty()
+            && let [Prop { name: b"vertex_indices" | b"vertex_index", list: Some(count), kind }] = e.props[..]
+            && (Values { ..v }).next(count) == Some(3.0)
+            && let Some((row, n)) = alike(&v, e, cancel)
+        {
+            let (rows, rest) = v.rest.split_at(n * row);
+            canvas.many(n, PLAIN, |i| {
+                let mut at = Values { rest: &rows[i * row + count.size()..], how: v.how };
+                let mut corner = || at.next(kind).filter(|i| *i >= 0.0).and_then(|i| points.at.get(i as usize).copied());
+                Some([corner()?, corner()?, corner()?])
+            })?;
+            v.rest = rest;
+            if (n as u64) < e.count {
+                break;
             }
-            (face.clear(), uv.clear());
-            let (mut own, mut has_own, mut picture) = ([0.0f32; 3], false, 0);
-            for p in &e.props {
-                let Some(first) = v.next(p.list.unwrap_or(p.kind)) else { break 'all };
-                if p.list.is_none() {
-                    if let Some(k) = part(p.name) {
-                        own[k] = (first / p.kind.full()) as f32;
-                        has_own = true;
-                    } else if p.name == b"texnumber" {
-                        picture = first as usize;
-                    }
-                    continue;
+            continue;
+        }
+        let (runs, whole) = side_by_side(&mut v, e, canvas.room(), cancel, |v, rows, run, room| faces(v, rows, e, &points, &pictures, run, room))?;
+        canvas.runs(runs)?;
+        if !whole {
+            break;
+        }
+    }
+    canvas.finish()
+}
+
+/// Reads rows of any other element than the points: its faces, if it has some.
+fn faces(v: &mut Values, rows: u64, e: &Element, points: &Points, pictures: &[Option<Picture>], run: &mut Run, room: &Room) -> Result<bool, Error> {
+    let (mut face, mut uv, mut at, mut corner_colours, mut corner_uv) = (Vec::<f64>::new(), Vec::<f64>::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut said = 0;
+    for i in 0..rows {
+        if i % 4096 == 0 || run.len() - said > 4096 {
+            room.take(run.len() - said)?;
+            said = run.len();
+        }
+        (face.clear(), uv.clear());
+        let (mut own, mut has_own, mut picture) = ([0.0f32; 3], false, 0);
+        for p in &e.props {
+            let Some(first) = v.next(p.list.unwrap_or(p.kind)) else { return Ok(false) };
+            if p.list.is_none() {
+                if let Some(k) = part(p.name) {
+                    own[k] = (first / p.kind.full()) as f32;
+                    has_own = true;
+                } else if p.name == b"texnumber" {
+                    picture = first as usize;
                 }
-                let mut ignored = Vec::new();
-                let list = match p.name {
-                    b"vertex_indices" | b"vertex_index" => &mut face,
-                    b"texcoord" => &mut uv,
-                    _ => &mut ignored,
-                };
-                for i in 0..first as u64 {
-                    // (the length of a list is the file's word: one of billions must stop too)
-                    if i % (1 << 20) == 1 << 19 {
-                        near.go_on()?;
-                    }
-                    let Some(x) = v.next(p.kind) else { break 'all };
-                    list.push(x);
-                }
+                continue;
             }
-            let mut put = |face: &[f64], uv: &[f64]| -> Result<(), Error> {
-                (at.clear(), corner_colours.clear(), corner_uv.clear());
-                at.extend(face.iter().filter_map(|&i| points.get(i as usize).copied()));
-                // (one that names a point that is not there is left out whole)
-                if at.len() < 3 || at.len() != face.len() || face.iter().any(|i| *i < 0.0) {
-                    return Ok(());
-                }
-                let mut skin = Skin::plain(if has_own { rgb_of(own) } else { PLAIN });
-                if !has_own && !colours.is_empty() {
-                    corner_colours.extend(face.iter().map(|&i| colours[i as usize]));
-                    skin.corners = Some(&corner_colours);
-                }
-                if uv.len() == 2 * face.len() {
-                    corner_uv.extend(uv.chunks_exact(2).map(|c| [c[0] as f32, c[1] as f32]));
-                } else if !on_picture.is_empty() {
-                    corner_uv.extend(face.iter().map(|&i| on_picture[i as usize]));
-                }
-                let shown = if corner_uv.is_empty() { None } else { h.pictures.get(picture).and_then(|n| near.picture(n)) };
-                let shown = shown.map(|image| Picture { image, tile: [Tile::Wrap; 2], holes: false });
-                if let Some(p) = &shown {
-                    skin = Skin { picture: Some((p, &corner_uv)), ..Skin::plain(PLAIN) };
-                }
-                canvas.face(&at, skin)
+            let mut ignored = Vec::new();
+            let list = match p.name {
+                b"vertex_indices" | b"vertex_index" => &mut face,
+                b"texcoord" => &mut uv,
+                _ => &mut ignored,
             };
-            if e.name == b"face" {
-                put(&face, &uv)?;
-            } else if e.name == b"tristrips" {
-                for strip in face.split(|i| *i < 0.0) {
-                    for (i, t) in strip.windows(3).enumerate() {
-                        let t = if i % 2 == 0 { [t[0], t[1], t[2]] } else { [t[1], t[0], t[2]] };
-                        // (a strip turns a corner by naming a point twice)
-                        if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] {
-                            put(&t, &[])?;
-                        }
+            for i in 0..first as u64 {
+                // (the length of a list is the file's word: one of billions must stop too)
+                if i % (1 << 20) == 1 << 19 {
+                    room.take(0)?;
+                }
+                let Some(x) = v.next(p.kind) else { return Ok(false) };
+                list.push(x);
+            }
+        }
+        let mut put = |face: &[f64], uv: &[f64]| {
+            (at.clear(), corner_colours.clear(), corner_uv.clear());
+            at.extend(face.iter().filter_map(|&i| points.at.get(i as usize).copied()));
+            // (one that names a point that is not there is left out whole)
+            if at.len() < 3 || at.len() != face.len() || face.iter().any(|i| *i < 0.0) {
+                return;
+            }
+            let mut skin = Skin::plain(if has_own { rgb_of(own) } else { PLAIN });
+            if !has_own && !points.colours.is_empty() {
+                corner_colours.extend(face.iter().map(|&i| points.colours[i as usize]));
+                skin.corners = Some(&corner_colours);
+            }
+            if uv.len() == 2 * face.len() {
+                corner_uv.extend(uv.chunks_exact(2).map(|c| [c[0] as f32, c[1] as f32]));
+            } else if !points.on_picture.is_empty() {
+                corner_uv.extend(face.iter().map(|&i| points.on_picture[i as usize]));
+            }
+            if !corner_uv.is_empty()
+                && let Some(Some(p)) = pictures.get(picture)
+            {
+                skin = Skin { picture: Some((p, &corner_uv)), ..Skin::plain(PLAIN) };
+            }
+            run.face(&at, skin);
+        };
+        if e.name == b"face" {
+            put(&face, &uv);
+        } else if e.name == b"tristrips" {
+            for strip in face.split(|i| *i < 0.0) {
+                for (i, t) in strip.windows(3).enumerate() {
+                    let t = if i % 2 == 0 { [t[0], t[1], t[2]] } else { [t[1], t[0], t[2]] };
+                    // (a strip turns a corner by naming a point twice)
+                    if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] {
+                        put(&t, &[]);
                     }
                 }
             }
         }
     }
-    canvas.finish()
+    room.take(run.len() - said)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -336,5 +537,40 @@ mod tests {
         let stopped = AtomicBool::new(true);
         assert!(matches!(read(strip, &Near::new(None, &stopped, 1), u64::MAX), Err(Error::Cancelled)));
         assert!(matches!(read(strip, &Near::new(None, &AtomicBool::new(false), 1), 36), Err(Error::TooBig)));
+    }
+
+    #[test]
+    fn many_threads_read_what_one_does() {
+        const SIDE: usize = 200;
+        let head = |how: &str| format!("ply\nformat {how} 1.0\nelement vertex {}\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nelement face {}\nproperty list uchar int vertex_indices\nend_header\n", SIDE * SIDE, 2 * SIDE * (SIDE - 1));
+        let points: Vec<([f32; 3], [u8; 3])> = (0..SIDE * SIDE).map(|i| ([(i % SIDE) as f32, (i / SIDE) as f32, (i % 5) as f32 / 4.0], [(i * 7) as u8, (i / 3) as u8, 9])).collect();
+        // (three corners and four in turn, now and then one that is not there)
+        let faces: Vec<Vec<i32>> = (0..2 * SIDE * (SIDE - 1)).map(|n| {
+            let i = (n / 2) as i32;
+            let s = SIDE as i32;
+            if n % 2 == 0 { vec![i, i + 1, i + s] } else if n % 999 == 0 { vec![i, i + 1, 1 << 20] } else { vec![i, i + 1, i + s, i + s - 1] }
+        }).collect();
+        let mut rows: Vec<String> = points.iter().map(|(p, c)| format!("{} {} {} {} {} {}", p[0], p[1], p[2], c[0], c[1], c[2])).collect();
+        rows.extend(faces.iter().map(|f| format!("{} {}", f.len(), f.iter().map(i32::to_string).collect::<Vec<_>>().join(" "))));
+        let text = |rows: &[String], between: &str| ply(format!("{}{}", head("ascii"), rows.join(between)).as_bytes()).unwrap();
+        // all in one line: one thread; a row a line: many
+        let one = text(&rows, " ");
+        assert!(one.0.len() > 1_000_000 && one.1.len() == one.0.len());
+        let mut b = head("binary_little_endian").into_bytes();
+        points.iter().for_each(|(p, c)| (p.iter().for_each(|v| b.extend(v.to_le_bytes())), b.extend(c)).1);
+        faces.iter().for_each(|f| (b.push(f.len() as u8), f.iter().for_each(|i| b.extend(i.to_le_bytes()))).1);
+        // (a line too many in the middle, and the rows keep to the lines no longer)
+        let mut odd = rows.clone();
+        odd[SIDE] = odd[SIDE].replacen(' ', "\n", 1);
+        for many in [text(&rows, "\n"), text(&rows, "\r\n"), text(&odd, "\n"), ply(&b).unwrap()] {
+            assert_eq!(many.2, one.2);
+            assert!(many.0 == one.0 && many.1 == one.1);
+        }
+        // cut off: what is there is shown
+        b.truncate(b.len() - 17 * 10_000);
+        let cut = ply(&b).unwrap();
+        assert!(cut.2 > 0 && cut.2 < one.2 && cut.0[..1000] == one.0[..1000]);
+        // no more than there is room for
+        assert!(matches!(read(&b, &Near::new(None, &AtomicBool::new(false), u64::MAX), 36 * 10_000), Err(Error::TooBig)));
     }
 }

@@ -203,21 +203,28 @@ fn load_here(path: &Path, max_file: u64, cancel: &AtomicBool) -> Result<Mesh, Er
     }
     // a big one by several threads, each its own part: an SSD gives a file faster that way, and the memory is made ready by all of
     // them (a disk that turns gets few enough requests to put them in order)
-    const BIG: u64 = 32 << 20;
+    const BIG: u64 = 1 << 20;
     const PART: usize = 8 << 20;
     if len > BIG {
+        let part = (len as usize).div_ceil(4).min(PART);
         drop(data);
         let mut data = vec![0u8; len as usize];
-        let readers = threads(4, "mesh-read").ok_or_else(|| Error::Io(std::io::ErrorKind::OutOfMemory.into()))?;
-        readers.install(|| {
-            data.par_chunks_mut(PART).with_max_len(1).enumerate().try_for_each(|(i, part)| {
-                for (j, step) in part.chunks_mut(1 << 20).enumerate() {
+        let mut read = || {
+            data.par_chunks_mut(part).with_max_len(1).enumerate().try_for_each(|(i, to)| {
+                // (each opens the file for itself: Windows lets only one at a time read through the same opened one)
+                let file = std::fs::File::open(path)?;
+                for (j, step) in to.chunks_mut(1 << 20).enumerate() {
                     going(cancel)?;
-                    read_at(&file, ((i * PART) + (j << 20)) as u64, step)?;
+                    read_at(&file, ((i * part) + (j << 20)) as u64, step)?;
                 }
                 Ok::<_, Error>(())
             })
-        })?;
+        };
+        if len <= 4 * PART as u64 {
+            read()?;
+        } else {
+            threads(4, "mesh-read").ok_or_else(|| Error::Io(std::io::ErrorKind::OutOfMemory.into()))?.install(read)?;
+        }
         return Mesh::read(&ext, &data, path.parent(), max_file, cancel);
     }
     const STEP: u64 = 1 << 20;
@@ -354,7 +361,7 @@ impl Mesh {
 
     fn new(tris: Vec<Tri>, up: Up) -> Option<Mesh> {
         const NONE: ([f32; 3], [f32; 3]) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-        const RUN: usize = 1 << 14;
+        const RUN: usize = 1 << 12;
         let (min, max) = tris
             .par_chunks(RUN)
             .map(|run| {

@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use rayon::prelude::*;
 use serde_json::Value;
 
 use crate::near::Near;
@@ -37,6 +38,33 @@ struct Doc<'a> {
 struct List {
     each: usize,
     all: Vec<f32>,
+}
+
+/// The same as they stand in the file.
+struct Groups<'a> {
+    kind: u64,
+    each: usize,
+    data: &'a [u8],
+    stride: usize,
+    /// How many bytes a group has.
+    len: usize,
+    count: usize,
+}
+
+impl Groups<'_> {
+    fn at(&self, i: usize) -> &[u8] {
+        &self.data[i * self.stride..i * self.stride + self.len]
+    }
+
+    /// The first number of a group, a whole one.
+    fn index(&self, i: usize) -> usize {
+        let b = self.at(i);
+        match self.kind {
+            5121 => b[0] as usize,
+            5123 => u16::from_le_bytes([b[0], b[1]]) as usize,
+            _ => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize,
+        }
+    }
 }
 
 impl List {
@@ -121,8 +149,8 @@ impl<'a> Doc<'a> {
         Some((data.get(from..from.checked_add(index(v, "byteLength")?)?)?, index(v, "byteStride")))
     }
 
-    /// The bytes of a list of numbers: kind of number, how many belong together, and each group's bytes.
-    fn groups(&self, accessor: &Value) -> Option<(u64, usize, impl Iterator<Item = &[u8]>)> {
+    /// The bytes of a list of numbers.
+    fn groups(&self, accessor: &Value) -> Option<Groups<'_>> {
         let kind = accessor.get("componentType")?.as_u64()?;
         let size = match kind {
             5120 | 5121 => 1,
@@ -146,7 +174,7 @@ impl<'a> Doc<'a> {
         if count == 0 || (count - 1).checked_mul(stride)?.checked_add(len)? > data.len() {
             return None;
         }
-        Some((kind, each, (0..count).map(move |i| &data[i * stride..i * stride + len])))
+        Some(Groups { kind, each, data, stride, len, count })
     }
 
     fn list(&self, i: usize) -> Result<Option<Rc<List>>, Error> {
@@ -156,19 +184,19 @@ impl<'a> Doc<'a> {
         let read = || {
             let accessor = self.item("accessors", i)?;
             let whole = accessor.get("normalized").and_then(Value::as_bool).unwrap_or(false);
-            let (kind, each, groups) = self.groups(accessor)?;
-            let mut all = Vec::with_capacity(index(accessor, "count")? * each);
+            let g = self.groups(accessor)?;
             let part = |v: f32, full: f32| if whole { (v / full).max(-1.0) } else { v };
-            for g in groups {
-                match kind {
-                    5120 => all.extend(g.iter().map(|b| part(*b as i8 as f32, 127.0))),
-                    5121 => all.extend(g.iter().map(|b| part(*b as f32, 255.0))),
-                    5122 => all.extend(g.chunks_exact(2).map(|b| part(i16::from_le_bytes([b[0], b[1]]) as f32, 32767.0))),
-                    5123 => all.extend(g.chunks_exact(2).map(|b| part(u16::from_le_bytes([b[0], b[1]]) as f32, 65535.0))),
-                    5125 => all.extend(g.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32)),
-                    _ => all.extend(g.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))),
-                }
-            }
+            let number = |b: &[u8]| match g.kind {
+                5120 => part(b[0] as i8 as f32, 127.0),
+                5121 => part(b[0] as f32, 255.0),
+                5122 => part(i16::from_le_bytes([b[0], b[1]]) as f32, 32767.0),
+                5123 => part(u16::from_le_bytes([b[0], b[1]]) as f32, 65535.0),
+                5125 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32,
+                _ => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            };
+            let (each, size) = (g.each, g.len / g.each);
+            let mut all = vec![0.0; g.count * each];
+            all.par_chunks_mut(each).with_min_len(1 << 12).enumerate().for_each(|(i, to)| to.iter_mut().zip(g.at(i).chunks_exact(size)).for_each(|(to, b)| *to = number(b)));
             Some(Rc::new(List { each, all }))
         };
         let l = read();
@@ -178,15 +206,10 @@ impl<'a> Doc<'a> {
         Ok(l)
     }
 
-    /// Which corners the triangles have. (Apart from the other lists: an f32 does not hold every number of them.)
-    fn indices(&self, i: usize) -> Option<Vec<u32>> {
-        let (kind, _, groups) = self.groups(self.item("accessors", i)?)?;
-        Some(match kind {
-            5121 => groups.map(|g| g[0] as u32).collect(),
-            5123 => groups.map(|g| u16::from_le_bytes([g[0], g[1]]) as u32).collect(),
-            5125 => groups.map(|g| u32::from_le_bytes([g[0], g[1], g[2], g[3]])).collect(),
-            _ => return None,
-        })
+    /// Which corners the triangles have. (Apart from the other lists: an f32 does not hold every number of them. They are read where
+    /// they stand, as each is asked for once.)
+    fn indices(&self, i: usize) -> Option<Groups<'_>> {
+        self.groups(self.item("accessors", i)?).filter(|g| matches!(g.kind, 5121 | 5123 | 5125))
     }
 
     fn material(&self, i: usize) -> Option<Material> {
@@ -351,9 +374,8 @@ pub fn read(data: &[u8], near: &Near, max: u64) -> Result<Found, Error> {
                 continue;
             }
             let order = order.flatten();
-            let n = order.as_ref().map_or(points.all.len() / 3, |o| o.len());
-            let order = order.as_deref();
-            let corner = |i: usize| order.map_or(i, |o| o[i] as usize);
+            let n = order.as_ref().map_or(points.all.len() / 3, |o| o.count);
+            let corner = |i: usize| order.as_ref().map_or(i, |o| o.index(i));
             let count = if mode == 4 { n / 3 } else { n.saturating_sub(2) };
             let corners = |t: usize| {
                 match mode {
@@ -366,6 +388,16 @@ pub fn read(data: &[u8], near: &Near, max: u64) -> Result<Found, Error> {
             };
             // (most parts of a big file have one colour)
             if colours.is_none() && (material.laid.is_none() || on.is_none()) {
+                // (a point is mostly the corner of six triangles: put in its place once)
+                let all = points.all.len() / 3;
+                if n > all {
+                    let placed: Vec<Option<V>> = (0..all).into_par_iter().with_min_len(1 << 12).map(point).collect();
+                    canvas.many(count, material.colour, |t| {
+                        let [a, b, c] = corners(t).map(|i| placed.get(i).copied().flatten());
+                        Some([a?, b?, c?])
+                    })?;
+                    continue;
+                }
                 canvas.many(count, material.colour, |t| {
                     let [a, b, c] = corners(t).map(point);
                     Some([a?, b?, c?])
