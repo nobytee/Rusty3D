@@ -7,6 +7,7 @@ use rayon::prelude::*;
 use crate::near::Near;
 use crate::paint::{Canvas, Found, Picture, Room, Run, Skin, Tile, rgb_of};
 use crate::parse::{joined, lines, number};
+use crate::points::{self, Rows, Bytes};
 use crate::{Error, PLAIN, going};
 
 pub fn is_ply_head(head: &[u8]) -> bool {
@@ -165,6 +166,117 @@ fn head(data: &[u8]) -> Option<Head<'_>> {
         }
     }
     None
+}
+
+/// Where a value is in the rows of an element, and how it is written there.
+#[derive(Clone, Copy)]
+pub struct Column {
+    /// In bytes, or as the number of the word in a text.
+    pub at: usize,
+    kind: Kind,
+    big: bool,
+}
+
+impl Column {
+    #[inline(always)]
+    pub fn get(self, row: &[u8]) -> f64 {
+        let r = &row[self.at..];
+        if self.kind == Kind::F32 && !self.big {
+            return f32::from_le_bytes([r[0], r[1], r[2], r[3]]) as f64;
+        }
+        Values { rest: r, how: if self.big { How::Big } else { How::Little } }.next(self.kind).unwrap_or(f64::NAN)
+    }
+}
+
+/// The rows of one element, all of one size.
+pub struct Table<'a> {
+    pub element: &'a [u8],
+    pub names: Vec<&'a [u8]>,
+    pub columns: Vec<Column>,
+    /// The bytes of a row; `None`: a text.
+    pub row: Option<usize>,
+    pub count: u64,
+}
+
+impl Table<'_> {
+    pub fn find(&self, names: &[&[u8]]) -> Option<Column> {
+        names.iter().find_map(|n| self.names.iter().position(|m| m == n)).map(|i| self.columns[i])
+    }
+
+    pub fn three(&self, names: [&[&[u8]]; 3]) -> Option<[Column; 3]> {
+        Some([self.find(names[0])?, self.find(names[1])?, self.find(names[2])?])
+    }
+}
+
+/// The elements that are not empty, and where the first one begins; `None` when one of them has lists: a file with faces is a model.
+pub fn tables(file: &[u8]) -> Option<(Vec<Table<'_>>, usize)> {
+    let Head { how, elements, data, .. } = head(file)?;
+    let mut out = Vec::new();
+    for e in elements.iter().filter(|e| e.count > 0) {
+        if e.props.iter().any(|p| p.list.is_some()) {
+            return None;
+        }
+        let mut at = 0;
+        let columns = e
+            .props
+            .iter()
+            .map(|p| {
+                let c = Column { at, kind: p.kind, big: how == How::Big };
+                at += if how == How::Text { 1 } else { p.kind.size() };
+                c
+            })
+            .collect();
+        out.push(Table { element: e.name, names: e.props.iter().map(|p| p.name).collect(), columns, row: (how != How::Text).then_some(at), count: e.count });
+    }
+    Some((out, file.len() - data.len()))
+}
+
+/// A cloud of points, when the file is one. `file`: all of it, or its beginning when it is on the disk. (A text has to be here.)
+pub fn cloud(file: &[u8], source: Bytes, near: &Near) -> Option<Result<crate::Mesh, Error>> {
+    let (tables, start) = tables(file)?;
+    let t = tables.first().filter(|t| t.element == b"vertex")?;
+    let data = &file[start..];
+    if t.row.is_none() && matches!(source, Bytes::Disk(..)) {
+        return None;
+    }
+    let at = t.three([&[b"x"], &[b"y"], &[b"z"]])?;
+    let colour = t.three([&[b"red", b"diffuse_red", b"r"], &[b"green", b"diffuse_green", b"g"], &[b"blue", b"diffuse_blue", b"b"]]);
+    let bright = t.find(&[b"intensity", b"scalar_Intensity", b"scalar_intensity", b"reflectance"]).filter(|_| colour.is_none());
+    let full = colour.map_or(1.0, |c| 255.0 / c[0].kind.full());
+    let of = |c: [f64; 3]| crate::paint::rgb(c.map(|v| (v * full + 0.5) as u8));
+    let coloured = colour.is_some() || bright.is_some();
+    let binary = |row: usize| {
+        let rows = Rows::new(source, start as u64, row, t.count)?;
+        let (low, one) = match bright {
+            Some(b) => points::range(rows.sample()?.chunks_exact(row).map(|r| b.get(r)).collect()),
+            None => (0.0, 0.0),
+        };
+        rows.points(near, |r| {
+            let c = match (colour, bright) {
+                (Some(c), _) => of(c.map(|c| c.get(r))),
+                (_, Some(b)) => points::grey(((b.get(r) - low) * one) as f32),
+                _ => PLAIN,
+            };
+            (at.map(|c| c.get(r)), c)
+        })
+    };
+    let text = || {
+        let (low, one) = bright.map_or((0.0, 0.0), |b| {
+            let mut row = [0.0; 32];
+            points::range(lines(data).take(20_000).filter_map(|l| points::numbers(l, &mut row).get(b.at).copied()).collect())
+        });
+        points::text(data, near, |n| {
+            let three = |c: [Column; 3]| Some([*n.get(c[0].at)?, *n.get(c[1].at)?, *n.get(c[2].at)?]);
+            let c = match (colour, bright) {
+                (Some(c), _) => of(three(c)?),
+                (_, Some(b)) => points::grey(((n.get(b.at)? - low) * one) as f32),
+                _ => PLAIN,
+            };
+            Some((three(at)?, c))
+        })
+    };
+    let read = t.row.map_or_else(text, binary);
+    Some(read.and_then(|r| points::mesh(r, coloured, None, near)))
 }
 
 /// Which part of a colour a value is.

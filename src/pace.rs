@@ -15,6 +15,9 @@ pub const SLOW: Duration = Duration::from_millis(14);
 pub const MANY: usize = 300_000;
 /// From this many on the stand-in is made first, and is the first picture: the whole takes some tenths of a second to draw.
 pub const HUGE: usize = 3_000_000;
+/// A model of up to this many triangles is rounded (`Mesh::polish`) before its first picture: that takes a few milliseconds. A larger
+/// one is shown first and rounded behind it.
+pub const ROUND_FIRST: usize = 200_000;
 
 /// What a picture was, or is to be, drawn from.
 #[derive(Clone, Copy, Debug, PartialEq)]

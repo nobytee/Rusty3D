@@ -8,16 +8,20 @@
 
 #![forbid(unsafe_code)]
 
+mod alembic;
 mod amf;
 mod blend;
+mod cage;
 mod curved;
 mod cut;
 mod dae;
 mod fbx;
 mod filament;
+mod fog;
 mod gcode;
 mod gltf;
 mod inflate;
+mod lz4;
 mod near;
 mod obj;
 mod off;
@@ -25,24 +29,33 @@ mod paint;
 pub mod pace;
 mod parse;
 mod ply;
+mod points;
 mod raster;
+mod reader;
+mod round;
 mod shape;
 mod source;
 mod space;
+mod splats;
 mod step;
 mod studio;
 mod three_mf;
+mod usd;
+mod usda;
+mod usdc;
+mod vdb;
 mod zstd;
 
 use std::io::Read;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
 
 pub use raster::{Camera, Picture, Quality, Up, render, render_until};
 
+use points::Bytes;
 use near::Near;
 
 pub use filament::{FILAMENT_COLOURS, filament, filaments_from, filaments_with, hsv, read_filaments, rgb, save_filament, set_filaments};
@@ -55,7 +68,7 @@ pub use source::{Source, source, source_of};
 struct Readme;
 
 /// The extensions this crate reads (lower case).
-pub const EXTENSIONS: &[&str] = &["stl", "obj", "3mf", "ply", "off", "amf", "gltf", "glb", "dae", "3ds", "fbx", "step", "stp", "blend", "gcode", "gco", "g", "nc", "ngc", "bgcode"];
+pub const EXTENSIONS: &[&str] = &["stl", "obj", "3mf", "ply", "off", "amf", "gltf", "glb", "dae", "3ds", "fbx", "step", "stp", "blend", "gcode", "gco", "g", "nc", "ngc", "bgcode", "las", "pcd", "xyz", "pts", "splat", "spz", "abc", "usd", "usda", "usdc", "usdz", "vdb"];
 
 /// The largest file the preview opens. A model takes about as much memory as a binary STL file of it.
 /// (Of those that are packed, or name other files, it is also the most that is unpacked or read of these.)
@@ -69,12 +82,33 @@ pub type Tri = [[f32; 3]; 3];
 /// The colour of a triangle that has none: it is drawn in the grey of a model without colours.
 pub const PLAIN: u32 = u32::MAX;
 
-/// A model as plain triangles: every one carries its three corners, so drawing walks the memory front to back.
+/// What a model is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Triangles,
+    /// A scan: points without a surface between them.
+    Points,
+    /// Gaussian splats: soft blobs, many of which together look like a photograph.
+    Splats,
+    /// Smoke, fire, a cloud: how much of it there is at each place.
+    Fog,
+}
+
+/// What there is besides triangles.
+pub(crate) enum Body {
+    Triangles,
+    Points(points::Points),
+    Splats(splats::Splats),
+    Fog(Box<fog::Fog>),
+}
+
+/// A model as plain triangles: every one carries its three corners, so drawing walks the memory front to back. One that is made of
+/// something else ([`Mesh::kind`]) has no triangles; it is drawn, turned and framed by the same calls.
 pub struct Mesh {
     pub tris: Vec<Tri>,
     /// Each triangle's colour as `0xRRGGBB`, or [`PLAIN`]; empty when the file has none.
     pub colours: Vec<u32>,
-    /// How many triangles the file has. `tris` has more when some were cut for the colours on them.
+    /// How many triangles (or points, splats, places with smoke in them) the file has. `tris` has more when some were cut for the colours on them.
     pub count: usize,
     pub min: [f32; 3],
     pub max: [f32; 3],
@@ -84,6 +118,10 @@ pub struct Mesh {
     pub up: Up,
     /// The filaments the file gives only numbers for, and the colours they have here ([`set_filaments`]).
     pub slots: Vec<(u32, u32)>,
+    /// Which way the surface faces at the corners, once [`Mesh::polish`] has worked it out.
+    round: OnceLock<Vec<round::Corners>>,
+    scratch: Mutex<Option<raster::Scratch>>,
+    pub(crate) body: Body,
 }
 
 #[derive(Debug)]
@@ -174,6 +212,14 @@ pub fn is_mesh(ext: &str, head: &[u8]) -> bool {
         "step" | "stp" => step::is_step_head(head),
         "blend" => blend::is_blend_head(head),
         "gcode" | "gco" | "g" | "nc" | "ngc" | "bgcode" => gcode::is_gcode_head(head),
+        "las" => points::is_las_head(head),
+        "pcd" => points::is_pcd_head(head),
+        "xyz" | "pts" => points::is_list_head(head),
+        "splat" => splats::is_splat_head(head),
+        "spz" => splats::is_spz_head(head),
+        "abc" => alembic::is_abc_head(head),
+        "vdb" => vdb::is_vdb_head(head),
+        "usd" | "usda" | "usdc" | "usdz" => usd::is_usd_head(head),
         _ => false,
     }
 }
@@ -200,15 +246,22 @@ pub fn load(path: &Path, max_file: u64, cancel: &AtomicBool) -> Result<Mesh, Err
 fn load_here(path: &Path, max_file: u64, cancel: &AtomicBool) -> Result<Mesh, Error> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
-    if len > max_file {
-        return Err(Error::TooBig);
-    }
-    let mut data = Vec::with_capacity(len as usize);
+    let mut data = Vec::with_capacity(len.min(max_file) as usize);
     // the head decides before the rest is read: a build folder is full of `.obj` files that are no models
     (&mut file).take(HEAD_LEN as u64).read_to_end(&mut data)?;
     let ext = ext_of(path);
     if !is_mesh(&ext, &data) {
         return Err(Error::Empty);
+    }
+    // (of any size: only a part of it is ever in memory)
+    if len > 1 << 20
+        && let Some(made) = points::from_disk(&ext, path, len, &Near::new(path.parent(), cancel, max_file))
+    {
+        going(cancel)?;
+        return made;
+    }
+    if len > max_file {
+        return Err(Error::TooBig);
     }
     // a big one by several threads, each its own part: an SSD gives a file faster that way, and the memory is made ready by all of
     // them (a disk that turns gets few enough requests to put them in order)
@@ -344,6 +397,21 @@ impl Mesh {
             let count = tris.len();
             (tris, Vec::new(), count)
         };
+        // what is not made of triangles
+        let other = match ext {
+            "ply" => splats::from_ply(data, Bytes::Memory(data), near).or_else(|| ply::cloud(data, Bytes::Memory(data), near)),
+            "splat" => Some(splats::splat(Bytes::Memory(data), near)),
+            "spz" => Some(splats::spz(data, near)),
+            "las" => Some(points::las(data, Bytes::Memory(data), near)),
+            "pcd" => Some(points::pcd(data, Bytes::Memory(data), near)),
+            "xyz" | "pts" => Some(points::list(data, near)),
+            "vdb" => Some(vdb::read(data, near, max)),
+            _ => None,
+        };
+        if let Some(other) = other {
+            going(cancel)?;
+            return other;
+        }
         let ((tris, colours, count), up) = match ext {
             // printers and CAD programs, STL's home, have Z up; OBJ comes from modelling programs, where it is Y
             "stl" => (plain(parse::stl(data, cancel)), Up::Z),
@@ -351,6 +419,9 @@ impl Mesh {
             "3mf" => (three_mf::read(data, near, max)?, Up::Z),
             // (nothing says it for these two: the scans everybody knows stand on their Y)
             "ply" => (ply::read(data, near, max)?, Up::Y),
+            // (it always stands on its Y)
+            "abc" => (alembic::read(data, near, max)?, Up::Y),
+            "usd" | "usda" | "usdc" | "usdz" => usd::read(data, near, max)?,
             "off" => (off::read(data, near, max)?, Up::Y),
             "amf" => (amf::read(data, near, max)?, Up::Z),
             "gltf" | "glb" => (gltf::read(data, near, max)?, Up::Y),
@@ -393,7 +464,23 @@ impl Mesh {
             .reduce(|| 0.0, f32::max);
         let radius = far.sqrt();
         // a single point many times over, or numbers too big to square
-        (radius > 0.0 && radius.is_finite()).then_some(Mesh { count: tris.len(), tris, colours: Vec::new(), min, max, radius, up, slots: Vec::new() })
+        (radius > 0.0 && radius.is_finite()).then_some(Mesh { count: tris.len(), tris, colours: Vec::new(), min, max, radius, up, slots: Vec::new(), round: OnceLock::new(), scratch: Mutex::new(None), body: Body::Triangles })
+    }
+
+    /// One that is not made of triangles; `min` and `max`: the box that the picture is made for.
+    pub(crate) fn of(body: Body, min: [f32; 3], max: [f32; 3], up: Up, count: usize) -> Option<Mesh> {
+        let radius = (0..3).map(|k| (max[k] - min[k]).powi(2)).sum::<f32>().sqrt() * 0.5;
+        let none = Mesh { count, tris: Vec::new(), colours: Vec::new(), min, max, radius, up, slots: Vec::new(), round: OnceLock::new(), scratch: Mutex::new(None), body };
+        (radius > 0.0 && radius.is_finite()).then_some(none)
+    }
+
+    pub fn kind(&self) -> Kind {
+        match self.body {
+            Body::Triangles => Kind::Triangles,
+            Body::Points(_) => Kind::Points,
+            Body::Splats(_) => Kind::Splats,
+            Body::Fog(_) => Kind::Fog,
+        }
     }
 
     /// The same model with far fewer triangles, to turn a scan of millions smoothly: all corners in one cell of a fine grid become one
@@ -461,7 +548,41 @@ impl Mesh {
             })
             .collect();
         let colours = if self.colours.is_empty() { Vec::new() } else { left.iter().map(|(_, i)| self.colours[*i as usize]).collect() };
-        Some(Mesh { tris, colours, count: self.count, min: self.min, max: self.max, radius: self.radius, up: self.up, slots: self.slots.clone() })
+        let coarse = Mesh { tris, colours, count: self.count, min: self.min, max: self.max, radius: self.radius, up: self.up, slots: self.slots.clone(), round: OnceLock::new(), scratch: Mutex::new(None), body: Body::Triangles };
+        // (it stands in for the whole while that is turned, and must not look different)
+        if self.round.get().is_some() {
+            coarse.polish_here(stop);
+        }
+        Some(coarse)
+    }
+
+    /// Makes round shapes round: until then each triangle is lit as the flat piece it is. It is a step of its own, for after the first
+    /// picture, so that nobody waits for it. `true`: the model looks different now. Given up once `stop` is set.
+    pub fn polish(&self, stop: &AtomicBool) -> bool {
+        aside(|| self.polish_here(stop))
+    }
+
+    /// Which way the surface faces at the three corners of a triangle (of length 1): for who draws the triangles themselves. All the
+    /// same as long as [`Mesh::polish`] was not called, and where it is flat.
+    pub fn faces(&self, i: usize) -> [[f32; 3]; 3] {
+        let [a, b, c] = self.tris[i];
+        let (p, q): ([f32; 3], [f32; 3]) = (std::array::from_fn(|k| (b[k] - a[k]) / self.radius), std::array::from_fn(|k| (c[k] - a[k]) / self.radius));
+        let n = [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+        let long = n.iter().map(|v| (*v as f64).powi(2)).sum::<f64>().sqrt();
+        let own = n.map(|v| if long > 0.0 { (v as f64 / long) as f32 } else { 0.0 });
+        self.round.get().map_or([own; 3], |r| round::unpack(&r[i]).map(|n| n.unwrap_or(own)))
+    }
+
+    /// Whether [`Mesh::polish`] has been done, so that a picture from before it can be drawn anew.
+    pub fn polished(&self) -> bool {
+        self.round.get().is_some()
+    }
+
+    fn polish_here(&self, stop: &AtomicBool) -> bool {
+        if self.round.get().is_some() || self.tris.is_empty() || self.tris.len() > round::MOST {
+            return false;
+        }
+        round::corners(&self.tris, stop).is_ok_and(|c| self.round.set(c).is_ok())
     }
 
     /// Width, depth and height in the file's own units (STL and OBJ do not say which; millimetres are usual).

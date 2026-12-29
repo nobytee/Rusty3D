@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/nobytee/Rusty3D/actions/workflows/ci.yml/badge.svg)](https://github.com/nobytee/Rusty3D/actions/workflows/ci.yml)
 
-The crate `rf-mesh`: reads 3D models and draws them on the CPU. Written in Rust for file previews: 13 kinds of files, no graphics card, no window, no `unsafe`.
+The crate `rf-mesh`: reads 3D models and draws them on the CPU. Written in Rust for file previews: 22 kinds of files, no graphics card, no window, no `unsafe`.
 
 ![A gear from a 3MF file, a coloured knot from a PLY file and a half printed vase from G-code, all drawn by rf-mesh](docs/models.png)
 
@@ -20,7 +20,7 @@ The crate `rf-mesh`: reads 3D models and draws them on the CPU. Written in Rust 
 | STL | binary and text | |
 | OBJ | with MTL materials and textures, or a colour at each point | |
 | 3MF | materials, colours, textures, assemblies, filaments and painted spots of the slicers | projects saved only as sliced plates show the finished plates |
-| PLY | text and binary, colours at the points or faces | point clouds without faces |
+| PLY | text and binary, colours at the points or faces; point clouds; Gaussian splats | |
 | OFF, AMF | colours; AMF also zipped | colours AMF gives as a formula |
 | glTF, GLB | version 2, materials and textures | files packed with Draco or meshopt, version 1 |
 | DAE, 3DS | materials and textures | |
@@ -28,8 +28,15 @@ The crate `rf-mesh`: reads 3D models and draws them on the CPU. Written in Rust 
 | STEP | solids, curved faces, assemblies, colours | |
 | Blender (`.blend`) | versions 2.4 to 5, materials, mirror, array and smoothing | other modifiers, geometry nodes, curves, texts |
 | G-code | `.gcode`, `.gco`, `.g`, `.nc`, `.ngc` and Prusa's `.bgcode`; the colours of the filaments or of the parts of a print | |
+| USD, USDA, USDC, USDZ | meshes and solids, materials, textures, instances, variants, parts from other files | `.usdc` older than 0.4, skeletons, curves; of an animation its beginning is shown |
+| Alembic (`.abc`) | meshes, transforms, colours | the old kind in HDF5 files; of an animation its beginning is shown |
+| Point clouds: LAS, PCD, XYZ, PTS | colours or brightness; a LAS, PCD or PLY of any size, as only what is drawn is taken into memory | LAZ, E57 |
+| Gaussian splats: `.splat`, `.spz`, PLY (also SuperSplat's packed one) | place, shape, colour, opacity | colours that change with the direction (spherical harmonics); `.ksplat`, `.sog` |
+| OpenVDB (`.vdb`) | smoke, fire, clouds; surfaces stored as distances | files older than version 222 of the format, or packed with Blosc other than LZ4 |
 
-Models are drawn solid and with flat shading. There is no transparency, no animation and no light to set.
+Models are drawn with soft light, and rounded where their surface is round: `Mesh::polish` finds out which edges are sharp and which only
+come from the triangles. Until it is called, each triangle is flat. Models are solid, only splats and smoke can be seen through. There is
+no animation and no light to set.
 
 ## Speed
 
@@ -80,6 +87,7 @@ use std::sync::atomic::AtomicBool;
 fn main() -> Result<(), rf_mesh::Error> {
     let stop = AtomicBool::new(false); // set it from another thread and the reading ends
     let mesh = rf_mesh::load("part.3mf".as_ref(), rf_mesh::MAX_FILE, &stop)?;
+    mesh.polish(&stop); // rounds it; a viewer can do so after the first picture
 
     let mut camera = rf_mesh::Camera::framed(&mesh, 800, 600);
     camera.orbit(0.1, 0.0);
@@ -90,12 +98,14 @@ fn main() -> Result<(), rf_mesh::Error> {
 }
 ```
 
-Both calls block, so make them on a thread of your own and not on the one of the interface.
+All of them block, so make them on a thread of your own and not on the one of the interface.
 
 | | |
 |---|---|
 | `handles`, `is_mesh` | whether a file is a model, by its name and by its first bytes |
 | `load`, `Mesh::from_bytes`, `Mesh::with` | read a model from the disk or from memory |
+| `Mesh::kind` | triangles, points, splats or smoke: all are drawn by the same calls |
+| `Mesh::polish` | rounds what is round |
 | `glimpse` | a rough look at a very large STL while the whole is read |
 | `saved_picture` | the small picture a slicer or Blender left in the file |
 | `render`, `render_until`, `Camera` | draw it, turn it, zoom it |

@@ -3,7 +3,7 @@
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use rf_mesh::{Camera, Quality, glimpse, load, render};
+use rf_mesh::{Camera, Kind, Quality, glimpse, load, render};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -17,7 +17,11 @@ fn main() {
     }
     let t = Instant::now();
     let mesh = load(path.as_ref(), u64::MAX, &AtomicBool::new(false)).unwrap();
-    println!("read: {:.1} ms, {} triangles, size {:?}", t.elapsed().as_secs_f64() * 1e3, mesh.tris.len(), mesh.size());
+    println!("read: {:.1} ms, {} {:?}, size {:?}", t.elapsed().as_secs_f64() * 1e3, mesh.count, mesh.kind(), mesh.size());
+    let t = Instant::now();
+    if mesh.polish(&AtomicBool::new(false)) {
+        println!("rounded: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    }
     let t = Instant::now();
     let mut cam = Camera::framed(&mesh, size, size);
     println!("frame: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
@@ -32,17 +36,19 @@ fn main() {
         }
         println!("{q:?} at {size}x{size}: {best:.1} ms");
     }
-    let t = Instant::now();
-    let coarse = mesh.coarse();
-    println!("coarse: {} triangles in {:.1} ms", coarse.tris.len(), t.elapsed().as_secs_f64() * 1e3);
-    let best = (0..7).map(|i| {
-        let mut c = cam;
-        c.orbit(i as f32 * 0.1, 0.0);
+    if mesh.kind() == Kind::Triangles {
         let t = Instant::now();
-        std::hint::black_box(render(&coarse, &c, size, size, Quality::Fast));
-        t.elapsed().as_secs_f64() * 1e3
-    });
-    println!("coarse, Fast: {:.1} ms", best.fold(f64::MAX, f64::min));
+        let coarse = mesh.coarse();
+        println!("coarse: {} triangles in {:.1} ms", coarse.tris.len(), t.elapsed().as_secs_f64() * 1e3);
+        let best = (0..7).map(|i| {
+            let mut c = cam;
+            c.orbit(i as f32 * 0.1, 0.0);
+            let t = Instant::now();
+            std::hint::black_box(render(&coarse, &c, size, size, Quality::Fast));
+            t.elapsed().as_secs_f64() * 1e3
+        });
+        println!("coarse, Fast: {:.1} ms", best.fold(f64::MAX, f64::min));
+    }
     if let Some(out) = args.next() {
         cam.up = mesh.up;
         let mut p = render(&mesh, &cam, size, size, Quality::Fine);
